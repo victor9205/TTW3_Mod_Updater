@@ -1,0 +1,25 @@
+# Virtual environments & Python caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# IDE & OS artifacts
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Runtime vaults, downloaded RPFM schemas, deployments, and generated audit reports
+mod_git_vault/
+updated_packs/
+schemas/*.ron
+*.pack
+*.log
+migration_report.json
+migration_report.md
