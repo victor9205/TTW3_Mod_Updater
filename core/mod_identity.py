@@ -460,7 +460,8 @@ def sync_wh3mm_mod_metadata(
 
         orig_title = str(orig_entry.get("humanName") or "").strip()
         orig_author = str(orig_entry.get("author") or "").strip()
-        if not orig_title and not orig_author:
+        orig_reqs = orig_entry.get("reqModIdToName")
+        if not orig_title and not orig_author and not orig_reqs:
             continue
 
         target_entry = dict(mod_user_data.get(upd_key) or {})
@@ -474,6 +475,10 @@ def sync_wh3mm_mod_metadata(
 
         if orig_author and target_entry.get("author") != orig_author:
             target_entry["author"] = orig_author
+            changed = True
+
+        if isinstance(orig_reqs, list) and orig_reqs and target_entry.get("reqModIdToName") != orig_reqs:
+            target_entry["reqModIdToName"] = orig_reqs
             changed = True
 
         if changed:

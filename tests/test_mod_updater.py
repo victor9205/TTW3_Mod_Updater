@@ -1177,6 +1177,7 @@ def test_wh3mm_mod_title_and_author_sync(tmp_path: Path) -> None:
                             "carstein6.pack": {
                                 "humanName": "Bloodlines: von Carstein Lord reskin (8 variants)",
                                 "author": "[unknown]",
+                                "reqModIdToName": [["2888171970", "Variant Selector"]],
                             },
                             "carstein6Alt.pack": {
                                 "humanName": "von Carstein Reskin, alternative",
@@ -1214,6 +1215,7 @@ def test_wh3mm_mod_title_and_author_sync(tmp_path: Path) -> None:
     assert mud["carstein6_UPDATED.pack"] == {
         "humanName": "Bloodlines: von Carstein Lord reskin (8 variants)_UPDATED",
         "author": "[unknown]",
+        "reqModIdToName": [["2888171970", "Variant Selector"]],
     }
     assert mud["carstein6Alt_UPDATED.pack"] == {
         "categories": ["Reskins"],
