@@ -15,6 +15,7 @@ Handles:
 from __future__ import annotations
 
 import ctypes
+import json
 import logging
 import os
 import re
@@ -22,7 +23,7 @@ import shutil
 import tempfile
 from ctypes import wintypes
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Dict, Optional, Tuple
 
 from PIL import Image, ImageDraw, ImageFont, PngImagePlugin
 
@@ -397,3 +398,100 @@ def _atomic_copy_file(src: Path, dst: Path) -> None:
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
+
+
+# ============================================================================
+# 4. WH3-Mod-Manager (`wh3mm`) Title & Author Metadata Sync
+# ============================================================================
+
+
+def find_wh3mm_config_path(configured_path: Optional[Path | str] = None) -> Optional[Path]:
+    """Locate `%APPDATA%\\wh3mm\\config.json` when WH3-Mod-Manager is installed."""
+    if configured_path is not None:
+        p = Path(configured_path)
+        return p if p.is_file() else None
+    appdata = os.environ.get("APPDATA")
+    if not appdata:
+        return None
+    cand = Path(appdata) / "wh3mm" / "config.json"
+    return cand if cand.is_file() else None
+
+
+def sync_wh3mm_mod_metadata(
+    pack_pairs: Dict[str, str],
+    wh3mm_config_path: Optional[Path | str] = None,
+) -> int:
+    """
+    Sync original mod titles (`humanName`) and `author` from `wh3mm` (`config.json`)
+    onto each `<original>_UPDATED.pack` entry inside `games.wh3.modUserData`, appending
+    `_UPDATED` idempotently to `humanName` so WH3-Mod-Manager displays the full mod title
+    (e.g. `Bloodlines: von Carstein Lord reskin (8 variants)_UPDATED`) instead of only
+    the raw pack filename.
+
+    `pack_pairs` maps `original_pack_filename -> updated_pack_filename`.
+    Returns the number of `modUserData` entries updated.
+    """
+    cfg_path = find_wh3mm_config_path(wh3mm_config_path)
+    if cfg_path is None or not pack_pairs:
+        return 0
+
+    try:
+        raw_text = cfg_path.read_text(encoding="utf-8")
+        data = json.loads(raw_text)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Could not read wh3mm config.json (%s): %s", cfg_path, exc)
+        return 0
+
+    wh3_section = data.get("games", {}).get("wh3")
+    if not isinstance(wh3_section, dict):
+        return 0
+
+    mod_user_data = wh3_section.setdefault("modUserData", {})
+    if not isinstance(mod_user_data, dict):
+        return 0
+
+    updated_count = 0
+    for orig_name, upd_name in pack_pairs.items():
+        orig_key = Path(orig_name).name
+        upd_key = Path(upd_name).name
+        orig_entry = mod_user_data.get(orig_key)
+        if not isinstance(orig_entry, dict):
+            continue
+
+        orig_title = str(orig_entry.get("humanName") or "").strip()
+        orig_author = str(orig_entry.get("author") or "").strip()
+        if not orig_title and not orig_author:
+            continue
+
+        target_entry = dict(mod_user_data.get(upd_key) or {})
+        changed = False
+
+        if orig_title:
+            new_title = format_updated_mod_name(orig_title)
+            if target_entry.get("humanName") != new_title:
+                target_entry["humanName"] = new_title
+                changed = True
+
+        if orig_author and target_entry.get("author") != orig_author:
+            target_entry["author"] = orig_author
+            changed = True
+
+        if changed:
+            mod_user_data[upd_key] = target_entry
+            updated_count += 1
+
+    if updated_count == 0:
+        return 0
+
+    fd, tmp_name = tempfile.mkstemp(prefix=".wh3mm_cfg_", suffix=".json", dir=str(cfg_path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(data, fh, indent=2, ensure_ascii=False)
+            fh.write("\n")
+        os.replace(tmp_path, cfg_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+    return updated_count

@@ -1158,6 +1158,71 @@ def test_optional_composite_pk_uniqueness_and_stealth_trailing_column_recovery(t
     assert by_id["1002"].migration_status == MigrationStatus.MANUAL_REVIEW
 
 
+def test_wh3mm_mod_title_and_author_sync(tmp_path: Path) -> None:
+    """
+    Verify `sync_wh3mm_mod_metadata` copies `humanName` (with idempotent `_UPDATED` suffix)
+    and `author` from the original Workshop mod entry in `wh3mm/config.json` onto the
+    `<original>_UPDATED.pack` entry without losing existing categories.
+    """
+    from core.mod_identity import sync_wh3mm_mod_metadata
+
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "configVersion": 1,
+                "games": {
+                    "wh3": {
+                        "modUserData": {
+                            "carstein6.pack": {
+                                "humanName": "Bloodlines: von Carstein Lord reskin (8 variants)",
+                                "author": "[unknown]",
+                            },
+                            "carstein6Alt.pack": {
+                                "humanName": "von Carstein Reskin, alternative",
+                                "author": "ModAuthor42",
+                            },
+                            "carstein6Alt_UPDATED.pack": {
+                                "categories": ["Reskins"],
+                            },
+                        }
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    changed = sync_wh3mm_mod_metadata(
+        {
+            "carstein6.pack": "carstein6_UPDATED.pack",
+            "carstein6Alt.pack": "carstein6Alt_UPDATED.pack",
+        },
+        wh3mm_config_path=cfg_path,
+    )
+    assert changed == 2
+
+    # Second run must be idempotent (0 changes, no duplicate `_UPDATED_UPDATED`)
+    changed_again = sync_wh3mm_mod_metadata(
+        {"carstein6.pack": "carstein6_UPDATED.pack"},
+        wh3mm_config_path=cfg_path,
+    )
+    assert changed_again == 0
+
+    saved = json.loads(cfg_path.read_text(encoding="utf-8"))
+    mud = saved["games"]["wh3"]["modUserData"]
+    assert mud["carstein6_UPDATED.pack"] == {
+        "humanName": "Bloodlines: von Carstein Lord reskin (8 variants)_UPDATED",
+        "author": "[unknown]",
+    }
+    assert mud["carstein6Alt_UPDATED.pack"] == {
+        "categories": ["Reskins"],
+        "humanName": "von Carstein Reskin, alternative_UPDATED",
+        "author": "ModAuthor42",
+    }
+
+
+
 
 
 

@@ -36,6 +36,7 @@ from core.mod_identity import (
     deploy_updated_thumbnail,
     format_updated_pack_filename,
     resolve_target_game_version,
+    sync_wh3mm_mod_metadata,
 )
 from core.pack_parser import (
     ModCategory,
@@ -537,6 +538,22 @@ class BatchUpdateOrchestrator:
                 records.append(rec)
                 if on_progress:
                     on_progress(processed_idx, total_packs, rec, msg)
+
+        # Sync human-readable mod titles & authors into WH3-Mod-Manager (`wh3mm/config.json`)
+        deployed_pairs = {
+            r.pack_filename: Path(r.deployed_path).name
+            for r in records
+            if r.deployed_path and r.migration_status != MigrationStatus.ERROR
+        }
+        if deployed_pairs:
+            try:
+                synced_n = sync_wh3mm_mod_metadata(deployed_pairs)
+                if synced_n:
+                    emit_log(
+                        f"[WH3MM] Synced {synced_n} mod title(s) & author(s) to WH3-Mod-Manager."
+                    )
+            except Exception as sync_exc:  # noqa: BLE001
+                emit_log(f"[WARN] Could not sync WH3-Mod-Manager titles: {sync_exc}")
 
         # Merge with any previously saved records from other mods so filtered runs keep full report context
         merged_map = self.reporter.load_records_map()

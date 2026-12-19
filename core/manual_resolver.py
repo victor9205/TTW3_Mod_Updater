@@ -32,7 +32,11 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from core.git_manager import ModGitManager, ModGitStatus
-from core.mod_identity import deploy_updated_thumbnail, resolve_target_game_version
+from core.mod_identity import (
+    deploy_updated_thumbnail,
+    resolve_target_game_version,
+    sync_wh3mm_mod_metadata,
+)
 from core.pack_parser import (
     deploy_pack_to_game_data,
     normalize_pfh5_header_in_place,
@@ -873,6 +877,10 @@ def apply_manual_resolutions(
             workshop_dir=workshop_dir,
         )
         deployed_str = str(deployed_file)
+        try:
+            sync_wh3mm_mod_metadata({pack_filename: deployed_file.name})
+        except Exception:  # noqa: BLE001
+            pass
         if workshop_dir is not None:
             orig_ws_pack = Path(workshop_dir) / mod_id / pack_filename
             if orig_ws_pack.is_file():
