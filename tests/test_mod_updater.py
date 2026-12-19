@@ -1016,6 +1016,149 @@ def test_updated_mod_naming_idempotency_and_thumbnail_banner(tmp_path: Path) -> 
     assert resolve_target_game_version(tmp_path / "nonexistent", schema_version=5) == "v5"
 
 
+def test_optional_composite_pk_uniqueness_and_stealth_trailing_column_recovery(tmp_path: Path) -> None:
+    """
+    Verify both automatic improvements:
+      1. Adding an `OptionalStringU8` primary-key column does NOT trigger Manual Review when
+         all rows already have unique composite primary keys (e.g. `alexx_ror.pack`),
+         but DOES trigger Manual Review if leaving it `None` would cause duplicate PKs.
+      2. Same-version tables missing 1 trailing `Optional*` column due to a CA stealth
+         column addition (e.g. `culture_settlement_occupation_options_tables` v7) decode via
+         prefix matching, pad the default `None`, and re-encode cleanly to `Updated`.
+    """
+    from core.schema_migrator import TableDefinition
+
+    ron_text = """
+    (
+        version: 5,
+        definitions: {
+            "mp_caps_mock_tables": [
+                (
+                    version: 1,
+                    fields: [
+                        (name: "cap", field_type: I32, is_key: false, default_value: None),
+                        (name: "unit_set", field_type: StringU8, is_key: true, default_value: None),
+                        (name: "subculture", field_type: OptionalStringU8, is_key: true, default_value: None),
+                    ],
+                ),
+                (
+                    version: 4,
+                    fields: [
+                        (name: "cap", field_type: I32, is_key: false, default_value: None),
+                        (name: "unit_set", field_type: StringU8, is_key: true, default_value: None),
+                        (name: "subculture", field_type: OptionalStringU8, is_key: true, default_value: None),
+                        (name: "character_name", field_type: OptionalStringU8, is_key: true, default_value: None),
+                    ],
+                ),
+            ],
+            "occupation_mock_tables": [
+                (
+                    version: 7,
+                    fields: [
+                        (name: "id", field_type: I64, is_key: true, default_value: None),
+                        (name: "option_name", field_type: StringU8, is_key: false, default_value: None),
+                        (name: "override_settlement_type", field_type: OptionalStringU8, is_key: false, default_value: None),
+                    ],
+                ),
+            ],
+        },
+    )
+    """
+    schema_file = tmp_path / "schema_wh3.ron"
+    schema_file.write_text(ron_text, encoding="utf-8")
+    schema_db = RonSchemaDatabase.from_ron_file(schema_file)
+
+    mp_v1 = schema_db.get_version("mp_caps_mock_tables", 1)
+    mp_v4 = schema_db.get_version("mp_caps_mock_tables", 4)
+    occ_v7 = schema_db.get_version("occupation_mock_tables", 7)
+    occ_v7_stealth_old = TableDefinition("occupation_mock_tables", 7, occ_v7.fields[:2])
+
+    ws_dir = tmp_path / "ws"
+    # Mod A: unique composite PKs + stealth-padded v7 occupation table -> must auto-resolve to Updated!
+    mod_a = ws_dir / "1001"
+    mod_a.mkdir(parents=True)
+    (mod_a / "clean_mod.pack").write_bytes(
+        build_pfh5_bytes(
+            [
+                (
+                    "db/mp_caps_mock_tables/mod_a",
+                    encode_binary_db_table(
+                        [
+                            {"cap": 1, "unit_set": "ror_1", "subculture": None},
+                            {"cap": 1, "unit_set": "ror_2", "subculture": None},
+                        ],
+                        mp_v1,
+                    ),
+                    False,
+                ),
+                (
+                    "db/occupation_mock_tables/mod_a",
+                    encode_binary_db_table(
+                        [
+                            {"id": 9991, "option_name": "occupy"},
+                            {"id": 9992, "option_name": "raze"},
+                        ],
+                        occ_v7_stealth_old,
+                    ),
+                    False,
+                ),
+            ]
+        )
+    )
+
+    # Mod B: duplicate composite PKs when character_name=None -> must STILL trigger Manual Review!
+    mod_b = ws_dir / "1002"
+    mod_b.mkdir(parents=True)
+    (mod_b / "colliding_pk.pack").write_bytes(
+        build_pfh5_bytes(
+            [
+                (
+                    "db/mp_caps_mock_tables/mod_b",
+                    encode_binary_db_table(
+                        [
+                            {"cap": 1, "unit_set": "same_ror", "subculture": None},
+                            {"cap": 2, "unit_set": "same_ror", "subculture": None},
+                        ],
+                        mp_v1,
+                    ),
+                    False,
+                ),
+            ]
+        )
+    )
+
+    data_dir = tmp_path / "data"
+    orch = BatchUpdateOrchestrator(
+        workshop_dir=ws_dir,
+        game_data_dir=data_dir,
+        vault_dir=tmp_path / "vault",
+        schema_path=schema_file,
+        report_dir=tmp_path / "reports",
+    )
+    records, _, _ = orch.run_batch_update()
+    by_id = {r.workshop_mod_id: r for r in records}
+
+    assert by_id["1001"].migration_status == MigrationStatus.UPDATED
+    notes_a = {n.table_type: n for n in by_id["1001"].table_notes}
+    assert notes_a["mp_caps_mock_tables"].action == "migrated"
+    assert notes_a["occupation_mock_tables"].action == "migrated"
+    assert "override_settlement_type" in notes_a["occupation_mock_tables"].note
+
+    # Verify Mod A's deployed occupation table decodes cleanly with full 3-col v7 schema!
+    dep_a = data_dir / "clean_mod_UPDATED.pack"
+    insp_a = parse_pack_file(dep_a, inspect_db_headers=True)
+    ent_occ = next(e for e in insp_a.entries if "occupation_mock_tables" in e.path)
+    dec_occ = decode_binary_db_table(read_packed_file_bytes(dep_a, ent_occ), occ_v7)
+    assert dec_occ.rows == [
+        {"id": 9991, "option_name": "occupy", "override_settlement_type": None},
+        {"id": 9992, "option_name": "raze", "override_settlement_type": None},
+    ]
+
+    # Mod B must still be flagged as Manual Review because of duplicate PKs
+    assert by_id["1002"].migration_status == MigrationStatus.MANUAL_REVIEW
+
+
+
 
 
 

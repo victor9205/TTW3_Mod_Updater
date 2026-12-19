@@ -820,24 +820,6 @@ def migrate_table_rows(
     added_cols = [f.name for f in target_def.fields if f.name not in src_names]
     removed_cols = [f.name for f in source_def.fields if f.name not in dst_names]
 
-    # Flag destructive key transitions so modder knows to verify foreign keys / PK uniqueness
-    manual_warning: Optional[str] = None
-    removed_keys = [f.name for f in source_def.fields if f.is_key and f.name in removed_cols]
-    added_keys_without_default = [
-        f.name
-        for f in target_def.fields
-        if f.is_key and f.name in added_cols and f.default_value is None
-    ]
-    if removed_keys:
-        manual_warning = (
-            f"Primary key column(s) removed in v{target_def.version}: {', '.join(removed_keys)}"
-        )
-    elif added_keys_without_default and len(rows) > 1:
-        manual_warning = (
-            f"New primary key column(s) added in v{target_def.version} with empty default: "
-            f"{', '.join(added_keys_without_default)}"
-        )
-
     migrated: List[Dict[str, Any]] = []
     for src_row in rows:
         new_row: Dict[str, Any] = {}
@@ -847,6 +829,32 @@ def migrate_table_rows(
             else:
                 new_row[dst_field.name] = dst_field.safe_default()
         migrated.append(new_row)
+
+    # Flag destructive key transitions so modder knows to verify foreign keys / PK uniqueness
+    manual_warning: Optional[str] = None
+    removed_keys = [f.name for f in source_def.fields if f.is_key and f.name in removed_cols]
+    added_keys_without_default = [
+        f
+        for f in target_def.fields
+        if f.is_key and f.name in added_cols and f.default_value is None
+    ]
+    if removed_keys:
+        manual_warning = (
+            f"Primary key column(s) removed in v{target_def.version}: {', '.join(removed_keys)}"
+        )
+    elif added_keys_without_default and len(rows) > 1:
+        pk_cols = target_def.key_field_names
+        seen_pks = {tuple(r.get(k) for k in pk_cols) for r in migrated} if pk_cols else set()
+        has_pk_collisions = bool(pk_cols) and len(seen_pks) < len(migrated)
+        has_non_optional_new_pk = any(
+            not f.field_type.startswith("Optional") for f in added_keys_without_default
+        )
+        if has_pk_collisions or has_non_optional_new_pk:
+            col_names = ", ".join(f.name for f in added_keys_without_default)
+            manual_warning = (
+                f"New primary key column(s) added in v{target_def.version} with empty default: "
+                f"{col_names}"
+            )
 
     return migrated, added_cols, removed_cols, manual_warning
 
@@ -1085,6 +1093,46 @@ class VanillaGameDBIndex:
                 if s_val not in vanilla_vals and s_val not in local_vals:
                     dead_refs.append((r_idx, f.name, s_val, f"{ref_tbl}.{ref_col}"))
         return dead_refs
+
+
+def _try_recover_stealth_trailing_columns(
+    plain_bytes: bytes,
+    target_def: TableDefinition,
+    max_trim: int = 3,
+) -> Optional[Tuple[DecodedDBTable, TableDefinition, List[str]]]:
+    """
+    Recover from Creative Assembly "stealth column additions" (when CA appends 1..3 trailing
+    Optional/defaulted columns to a table in a patch without bumping its version number).
+
+    Only succeeds if:
+      - Every omitted trailing column is safe to default (`Optional*` or explicit `default_value`,
+        and never a non-Optional `is_key` column without a default).
+      - `decode_binary_db_table` consumes 100% of `plain_bytes` (`offset == total`) on the prefix.
+    """
+    total_cols = len(target_def.fields)
+    for trim_n in range(1, min(max_trim, total_cols) + 1):
+        prefix_count = total_cols - trim_n
+        if prefix_count <= 0:
+            break
+        omitted = target_def.fields[prefix_count:]
+        if not all(
+            (f.field_type.startswith("Optional") or f.default_value is not None)
+            and not (f.is_key and not f.field_type.startswith("Optional") and f.default_value is None)
+            for f in omitted
+        ):
+            continue
+
+        prefix_def = TableDefinition(
+            table_type=target_def.table_type,
+            version=target_def.version,
+            fields=target_def.fields[:prefix_count],
+        )
+        try:
+            decoded_prefix = decode_binary_db_table(plain_bytes, prefix_def)
+            return decoded_prefix, prefix_def, [f.name for f in omitted]
+        except Exception:  # noqa: BLE001
+            continue
+    return None
 
 
 def _prune_rows_with_dead_fks(
@@ -1388,18 +1436,68 @@ class SchemaMigrator:
                             )
                         )
                 except Exception as exc:  # noqa: BLE001
-                    review_count += 1
-                    table_notes.append(
-                        TableMigrationNote(
-                            internal_path=db_info.internal_path,
-                            table_type=db_info.table_type,
-                            old_version=db_info.version,
-                            target_version=target_def.version,
-                            row_count=db_info.row_count,
-                            action="manual_review",
-                            note=f"Decode check failed at v{db_info.version}: {exc}",
+                    recovered = _try_recover_stealth_trailing_columns(plain_bytes, target_def)
+                    if recovered is not None:
+                        decoded_prefix, prefix_def, padded_cols = recovered
+                        migrated_rows, added_cols, removed_cols, review_warn = migrate_table_rows(
+                            decoded_prefix.rows, prefix_def, target_def
                         )
-                    )
+                        dead_fks = self.vanilla_index.find_dead_vanilla_foreign_keys(
+                            migrated_rows, target_def, self.schema_db, mod_defined_keys
+                        )
+                        pruned_note = ""
+                        if dead_fks:
+                            total_before = len(migrated_rows)
+                            migrated_rows, pruned_desc = _prune_rows_with_dead_fks(
+                                migrated_rows, dead_fks
+                            )
+                            pruned_note = (
+                                f"; auto-pruned {total_before - len(migrated_rows)} row(s) "
+                                f"referencing deleted vanilla CA keys: {pruned_desc}"
+                            )
+                        replaced_payloads[db_info.internal_path] = encode_binary_db_table(
+                            migrated_rows,
+                            target_def=target_def,
+                            guid=decoded_prefix.guid or None,
+                            mystery_byte=decoded_prefix.mystery_byte,
+                        )
+                        migrated_count += 1
+                        if review_warn:
+                            review_count += 1
+                            action = "manual_review"
+                            note_msg = f"Stealth-padded v{target_def.version} ({review_warn}){pruned_note}"
+                        else:
+                            action = "migrated"
+                            note_msg = (
+                                f"Recovered stealth trailing column(s) at v{target_def.version} "
+                                f"(+{len(padded_cols)}/-0 cols: {', '.join(padded_cols)}){pruned_note}"
+                            )
+                        table_notes.append(
+                            TableMigrationNote(
+                                internal_path=db_info.internal_path,
+                                table_type=db_info.table_type,
+                                old_version=db_info.version,
+                                target_version=target_def.version,
+                                row_count=len(migrated_rows),
+                                action=action,
+                                added_columns=added_cols,
+                                removed_columns=removed_cols,
+                                note=note_msg,
+                            )
+                        )
+                    else:
+                        review_count += 1
+                        table_notes.append(
+                            TableMigrationNote(
+                                internal_path=db_info.internal_path,
+                                table_type=db_info.table_type,
+                                old_version=db_info.version,
+                                target_version=target_def.version,
+                                row_count=db_info.row_count,
+                                action="manual_review",
+                                note=f"Decode check failed at v{db_info.version}: {exc}",
+                            )
+                        )
                 continue
 
             # Notice: with `db.pack` ground truth, a mod ported from an older Total War game or
