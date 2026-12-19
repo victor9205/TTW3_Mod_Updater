@@ -309,6 +309,7 @@ class BatchUpdateOrchestrator:
         packs_to_process: Optional[List[PackInspectionResult]] = None,
         filter_mod_ids: Optional[Sequence[str]] = None,
         deploy_to_game: bool = True,
+        skip_unchanged_deploy: bool = True,
         on_progress: Optional[ProgressCallback] = None,
         on_log: Optional[LogCallback] = None,
         cancel_event: Optional[threading.Event] = None,
@@ -484,34 +485,56 @@ class BatchUpdateOrchestrator:
                 msg = outcome.message
 
                 if deploy_to_game and status_val != MigrationStatus.ERROR:
-                    try:
-                        deployed_file = deploy_pack_to_game_data(
-                            vault_pack_path=vault_pack_path,
-                            game_data_dir=self.game_data_dir,
-                            workshop_dir=self.workshop_dir,
+                    if skip_unchanged_deploy and status_val == MigrationStatus.NO_DB_CHANGES:
+                        # Clean up any redundant *_UPDATED.pack / .png left in game data from earlier runs
+                        stale_pack = self.game_data_dir / format_updated_pack_filename(vp.pack_filename)
+                        stale_thumb = stale_pack.with_suffix(".png")
+                        removed_stale: List[str] = []
+                        for stale_item in (stale_pack, stale_thumb):
+                            if stale_item.is_file():
+                                try:
+                                    stale_item.unlink()
+                                    removed_stale.append(stale_item.name)
+                                except OSError:
+                                    pass
+                        cleanup_note = (
+                            f"; removed redundant {', '.join(removed_stale)}"
+                            if removed_stale
+                            else ""
                         )
-                        deployed_str = str(deployed_file)
-                        thumb_note = ""
+                        msg = f"{msg} — skipped duplicate deploy (original Workshop pack is already compatible){cleanup_note}"
+                        emit_log(
+                            f"[SKIP-DEPLOY] Mod {mod_id}: `{vp.pack_filename}` has No DB Changes (use original){cleanup_note}"
+                        )
+                    else:
                         try:
-                            deployed_thumb = deploy_updated_thumbnail(
-                                workshop_pack_path=vp.pack_path,
-                                deployed_pack_path=deployed_file,
-                                game_version=self.target_game_version,
+                            deployed_file = deploy_pack_to_game_data(
+                                vault_pack_path=vault_pack_path,
+                                game_data_dir=self.game_data_dir,
                                 workshop_dir=self.workshop_dir,
                             )
-                            if deployed_thumb is not None:
-                                thumb_note = f" + thumbnail `{deployed_thumb.name}` [UPDATED_{self.target_game_version}]"
-                        except Exception as thumb_exc:  # noqa: BLE001
+                            deployed_str = str(deployed_file)
+                            thumb_note = ""
+                            try:
+                                deployed_thumb = deploy_updated_thumbnail(
+                                    workshop_pack_path=vp.pack_path,
+                                    deployed_pack_path=deployed_file,
+                                    game_version=self.target_game_version,
+                                    workshop_dir=self.workshop_dir,
+                                )
+                                if deployed_thumb is not None:
+                                    thumb_note = f" + thumbnail `{deployed_thumb.name}` [UPDATED_{self.target_game_version}]"
+                            except Exception as thumb_exc:  # noqa: BLE001
+                                emit_log(
+                                    f"[WARN] Mod {mod_id}: Thumbnail generation skipped: {thumb_exc}"
+                                )
                             emit_log(
-                                f"[WARN] Mod {mod_id}: Thumbnail generation skipped: {thumb_exc}"
+                                f"[DEPLOY] Mod {mod_id}: `{vp.pack_filename}` -> `{deployed_file.name}`{thumb_note} ({status_val.value})"
                             )
-                        emit_log(
-                            f"[DEPLOY] Mod {mod_id}: `{vp.pack_filename}` -> `{deployed_file.name}`{thumb_note} ({status_val.value})"
-                        )
-                    except Exception as deploy_exc:  # noqa: BLE001
-                        status_val = MigrationStatus.ERROR
-                        msg = f"Deployment failed: {deploy_exc}"
-                        emit_log(f"[ERROR] Mod {mod_id}: {msg}")
+                        except Exception as deploy_exc:  # noqa: BLE001
+                            status_val = MigrationStatus.ERROR
+                            msg = f"Deployment failed: {deploy_exc}"
+                            emit_log(f"[ERROR] Mod {mod_id}: {msg}")
 
                 rec = ModMigrationRecord(
                     workshop_mod_id=mod_id,
@@ -679,6 +702,7 @@ def run_headless_cli(args: argparse.Namespace) -> int:
     records, json_path, md_path = orchestrator.run_batch_update(
         filter_mod_ids=args.mod_id,
         deploy_to_game=not args.no_deploy,
+        skip_unchanged_deploy=not args.deploy_unchanged,
     )
 
     updated_n = sum(1 for r in records if r.migration_status == MigrationStatus.UPDATED)
@@ -1492,6 +1516,7 @@ def launch_gui(args: argparse.Namespace) -> int:
             self.search_var = ctk.StringVar(value="")
             self.filter_var = ctk.StringVar(value="All Mods")
             self.deploy_var = ctk.BooleanVar(value=not args.no_deploy)
+            self.only_changed_deploy_var = ctk.BooleanVar(value=not args.deploy_unchanged)
 
             # Feature 1: Active column sort state
             self._sort_col: str = "mod_id"
@@ -1574,9 +1599,16 @@ def launch_gui(args: argparse.Namespace) -> int:
             )
             self.cancel_btn.grid(row=0, column=2, padx=6, pady=8)
 
+            deploy_opts = ctk.CTkFrame(bar, fg_color="transparent")
+            deploy_opts.grid(row=0, column=3, padx=8, pady=4)
             ctk.CTkCheckBox(
-                bar, text="Deploy *_UPDATED.pack & Thumbnail", variable=self.deploy_var
-            ).grid(row=0, column=3, padx=10, pady=8)
+                deploy_opts, text="Deploy *_UPDATED.pack & Thumb", variable=self.deploy_var
+            ).grid(row=0, column=0, sticky="w")
+            ctk.CTkCheckBox(
+                deploy_opts,
+                text="Only deploy changed (skip No DB Changes)",
+                variable=self.only_changed_deploy_var,
+            ).grid(row=1, column=0, sticky="w")
 
             ctk.CTkOptionMenu(
                 bar,
@@ -1885,6 +1917,7 @@ def launch_gui(args: argparse.Namespace) -> int:
                     records, json_p, md_p = orch.run_batch_update(
                         packs_to_process=packs_only,
                         deploy_to_game=self.deploy_var.get(),
+                        skip_unchanged_deploy=self.only_changed_deploy_var.get(),
                         on_progress=lambda idx, tot, rec, msg: self._ui_queue.put(
                             ("row_progress", (idx, tot, rec))
                         ),
@@ -2241,7 +2274,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--no-deploy",
         action="store_true",
-        help="Update per-mod Git vault and audit reports without copying @updated_*.pack to game data.",
+        help="Update per-mod Git vault and audit reports without copying *_UPDATED.pack to game data.",
+    )
+    parser.add_argument(
+        "--deploy-unchanged",
+        action="store_true",
+        help="Also deploy *_UPDATED.pack copies for 'No DB Changes' mods (disabled by default to avoid duplicates).",
     )
     parser.add_argument(
         "--workshop-dir",

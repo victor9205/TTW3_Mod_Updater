@@ -1276,7 +1276,7 @@ class SchemaMigrator:
                 + (f"; normalized pack type -> {type_label}" if type_was_fixed else " (no DB tables)")
             )
             return PackMigrationOutcome(
-                status=MigrationStatus.NO_DB_CHANGES,
+                status=MigrationStatus.UPDATED if type_was_fixed else MigrationStatus.NO_DB_CHANGES,
                 engine_used="pfh5-header-normalizer",
                 old_timestamp=old_ts,
                 new_timestamp=written_ts,

@@ -120,9 +120,10 @@ When you open the GUI, the window is divided into **five horizontal zones** from
 - **`Batch Update Filtered`:** Runs the update pipeline **only on the mods currently shown in the table**.
   - *Tip:* If **`All Mods`** is selected and the search bar is blank, it updates everything. If you filtered down to `Category B (DB Tables)` or typed `vlad` into the search bar, it updates **only** those matching rows!
 - **`Stop`:** Safely stops a running batch right after the current mod finishes committing (never cuts a file in half).
-- **`Deploy @updated_*.pack to Data` checkbox:**
-  - **Checked (Default):** Commits the updated mod into `./mod_git_vault/<ID>/` **and** copies `@updated_<name>.pack` into your game `data` folder.
-  - **Unchecked:** Updates the Git vault and creates audit reports **without** copying files into your game `data` folder (useful for dry testing).
+- **`Deploy *_UPDATED.pack & Thumb` / `Only deploy changed (skip No DB Changes)` checkboxes:**
+  - By default, **`Only deploy changed (skip No DB Changes)`** is checked: mods whose status is **`No DB Changes`** are already compatible with your game, so **no duplicate `*_UPDATED.pack`** is created in `data` (and any old duplicate for that mod is cleaned up), leaving you to use the original Workshop mod directly.
+  - Uncheck **`Only deploy changed`** (or pass `--deploy-unchanged` in CLI) if you explicitly want `*_UPDATED.pack` copies for every mod.
+  - Uncheck **`Deploy *_UPDATED.pack & Thumb`** to update only the Git vault and audit reports without copying files to `data`.
 - **Filter Dropdown & Search Box:** Lets you narrow the table by category (`Category B`, `Category A`), status (`Pending`, `Updated`, `Manual Review`, `Errors / Category C`), Mod ID, or filename in real time. Selecting **`Pending`** shows only newly added or unmigrated mods so you can click **Batch Update Filtered** to update just those mods.
 - **KPI Counter (`Mods | DB | Updated | Review | Errors`):** Live scoreboard summarizing your load order at a glance.
 

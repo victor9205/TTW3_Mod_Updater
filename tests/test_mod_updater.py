@@ -594,7 +594,7 @@ def test_manual_review_choices_llm_prompt_and_tsv_resolution(tmp_path: Path) -> 
         schema_path=schema_file,
         report_dir=report_dir,
     )
-    records, _, _ = orch.run_batch_update()
+    records, _, _ = orch.run_batch_update(skip_unchanged_deploy=False)
     assert len(records) == 1
     assert records[0].migration_status == MigrationStatus.MANUAL_REVIEW
 
@@ -804,7 +804,7 @@ def test_vanilla_db_pack_version_anchor_and_dead_fk_pruning(tmp_path: Path) -> N
         schema_path=schema_file,
         report_dir=tmp_path / "reports",
     )
-    records, _, _ = orch.run_batch_update()
+    records, _, _ = orch.run_batch_update(skip_unchanged_deploy=False)
     rec = records[0]
 
     # 1. Verify agent_subtypes_mock_tables migrated v2 -> v3 (matching db.pack, NOT v19!)
@@ -979,7 +979,7 @@ def test_updated_mod_naming_idempotency_and_thumbnail_banner(tmp_path: Path) -> 
         report_dir=tmp_path / "reports",
         target_game_version="1.5.2",
     )
-    records, _, _ = orch.run_batch_update()
+    records, _, _ = orch.run_batch_update(skip_unchanged_deploy=False)
     assert len(records) == 1
 
     deployed_pack = game_data / "BetterCombat_UPDATED.pack"
@@ -1135,7 +1135,7 @@ def test_optional_composite_pk_uniqueness_and_stealth_trailing_column_recovery(t
         schema_path=schema_file,
         report_dir=tmp_path / "reports",
     )
-    records, _, _ = orch.run_batch_update()
+    records, _, _ = orch.run_batch_update(skip_unchanged_deploy=False)
     by_id = {r.workshop_mod_id: r for r in records}
 
     assert by_id["1001"].migration_status == MigrationStatus.UPDATED
@@ -1222,6 +1222,48 @@ def test_wh3mm_mod_title_and_author_sync(tmp_path: Path) -> None:
         "humanName": "von Carstein Reskin, alternative_UPDATED",
         "author": "ModAuthor42",
     }
+
+
+def test_skip_deploy_for_no_db_changes_and_toggle(tmp_path: Path) -> None:
+    """
+    Verify default `skip_unchanged_deploy=True` does NOT create duplicate `*_UPDATED.pack`
+    files in game `data` for `No DB Changes` mods (and cleans up any stale duplicates),
+    while `skip_unchanged_deploy=False` deploys them when explicitly requested.
+    """
+    ws_dir = tmp_path / "ws" / "3843141414"
+    ws_dir.mkdir(parents=True)
+    (ws_dir / "VladGlamour.pack").write_bytes(
+        build_pfh5_bytes([("script/glamour.lua", b"-- compatible", False)])
+    )
+
+    game_data = tmp_path / "game" / "data"
+    game_data.mkdir(parents=True)
+    # Seed a stale *_UPDATED.pack and *_UPDATED.png from an earlier run
+    stale_pack = game_data / "VladGlamour_UPDATED.pack"
+    stale_thumb = game_data / "VladGlamour_UPDATED.png"
+    stale_pack.write_bytes(b"stale")
+    stale_thumb.write_bytes(b"stale")
+
+    orch = BatchUpdateOrchestrator(
+        workshop_dir=tmp_path / "ws",
+        game_data_dir=game_data,
+        vault_dir=tmp_path / "vault",
+        report_dir=tmp_path / "reports",
+    )
+
+    # 1. Default (`skip_unchanged_deploy=True`): skips deploy and removes stale duplicate
+    records, _, _ = orch.run_batch_update()
+    assert len(records) == 1
+    assert records[0].migration_status == MigrationStatus.NO_DB_CHANGES
+    assert records[0].deployed_path == ""
+    assert not stale_pack.exists()
+    assert not stale_thumb.exists()
+
+    # 2. Explicit toggle (`skip_unchanged_deploy=False`): deploys *_UPDATED.pack
+    records2, _, _ = orch.run_batch_update(skip_unchanged_deploy=False)
+    assert records2[0].deployed_path.endswith("VladGlamour_UPDATED.pack")
+    assert stale_pack.is_file()
+
 
 
 
