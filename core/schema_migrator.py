@@ -24,11 +24,13 @@ from __future__ import annotations
 import csv
 import logging
 import os
+import pickle
 import shutil
 import ssl
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.request
 import uuid
@@ -55,6 +57,20 @@ OFFICIAL_WH3_SCHEMA_URL = (
     "https://raw.githubusercontent.com/Frodo45127/rpfm-schemas/master/schema_wh3.ron"
 )
 MIN_VALID_SCHEMA_BYTES = 256  # Ignore 2-byte `{}` table_patches stub files
+SCHEMA_CACHE_FORMAT_VERSION = 1
+
+_SCHEMA_MEM_CACHE_LOCK = threading.Lock()
+_SCHEMA_MEM_CACHE: Dict[Tuple[str, int, int], "RonSchemaDatabase"] = {}
+_VANILLA_INDEX_CACHE_LOCK = threading.Lock()
+_VANILLA_INDEX_CACHE: Dict[Tuple[str, int, int], "VanillaGameDBIndex"] = {}
+
+
+def clear_schema_caches() -> None:
+    """Clear in-memory schema and vanilla db.pack caches (useful for tests or manual reloads)."""
+    with _SCHEMA_MEM_CACHE_LOCK:
+        _SCHEMA_MEM_CACHE.clear()
+    with _VANILLA_INDEX_CACHE_LOCK:
+        _VANILLA_INDEX_CACHE.clear()
 
 
 # ============================================================================
@@ -426,10 +442,70 @@ class RonSchemaDatabase:
         self.source_path = source_path
 
     @classmethod
-    def from_ron_file(cls, path: Path | str) -> "RonSchemaDatabase":
-        p = Path(path)
+    def cache_path_for(cls, ron_path: Path | str) -> Path:
+        p = Path(ron_path)
+        return p.with_name(f"{p.name}.cache.pkl")
+
+    @classmethod
+    def from_ron_file(cls, path: Path | str, use_cache: bool = True) -> "RonSchemaDatabase":
+        p = Path(path).resolve()
+        st = p.stat()
+        mem_key = (str(p), st.st_size, st.st_mtime_ns)
+
+        if use_cache:
+            with _SCHEMA_MEM_CACHE_LOCK:
+                cached_mem = _SCHEMA_MEM_CACHE.get(mem_key)
+                if cached_mem is not None:
+                    return cached_mem
+
+            cache_file = cls.cache_path_for(p)
+            if cache_file.is_file():
+                try:
+                    with open(cache_file, "rb") as fh:
+                        payload = pickle.load(fh)
+                    if (
+                        isinstance(payload, tuple)
+                        and len(payload) == 4
+                        and payload[0] == SCHEMA_CACHE_FORMAT_VERSION
+                        and payload[1] == st.st_size
+                        and payload[2] == st.st_mtime_ns
+                        and isinstance(payload[3], RonSchemaDatabase)
+                    ):
+                        db_obj = payload[3]
+                        db_obj.source_path = p
+                        with _SCHEMA_MEM_CACHE_LOCK:
+                            _SCHEMA_MEM_CACHE[mem_key] = db_obj
+                        return db_obj
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("Ignoring stale/corrupt schema cache %s: %s", cache_file, exc)
+
         raw_text = p.read_text(encoding="utf-8")
-        return cls.from_ron_text(raw_text, source_path=p)
+        db_obj = cls.from_ron_text(raw_text, source_path=p)
+
+        if use_cache:
+            with _SCHEMA_MEM_CACHE_LOCK:
+                _SCHEMA_MEM_CACHE[mem_key] = db_obj
+            cache_file = cls.cache_path_for(p)
+            try:
+                tmp_fd, tmp_name = tempfile.mkstemp(
+                    prefix=".schema_cache_", suffix=".tmp", dir=str(p.parent)
+                )
+                os.close(tmp_fd)
+                tmp_path = Path(tmp_name)
+                try:
+                    with open(tmp_path, "wb") as fh:
+                        pickle.dump(
+                            (SCHEMA_CACHE_FORMAT_VERSION, st.st_size, st.st_mtime_ns, db_obj),
+                            fh,
+                            protocol=pickle.HIGHEST_PROTOCOL,
+                        )
+                    os.replace(tmp_path, cache_file)
+                except Exception:
+                    tmp_path.unlink(missing_ok=True)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Could not write schema cache %s: %s", cache_file, exc)
+
+        return db_obj
 
     @classmethod
     def from_ron_text(
@@ -971,7 +1047,10 @@ class VanillaGameDBIndex:
         self.db_pack_path: Optional[Path] = None
         self.table_versions: Dict[str, int] = {}
         self._inspected: Optional[PackInspectionResult] = None
+        self._entry_by_path: Dict[str, Any] = {}
+        self._tables_by_type: Dict[str, List[Any]] = {}
         self._column_cache: Dict[Tuple[str, str], Optional[set[str]]] = {}
+        self._cache_lock = threading.Lock()
 
         if game_data_dir is not None:
             cand = Path(game_data_dir) / "db.pack"
@@ -981,10 +1060,37 @@ class VanillaGameDBIndex:
                     insp = parse_pack_file(cand, inspect_db_headers=True)
                     if insp.category != ModCategory.CATEGORY_C:
                         self._inspected = insp
+                        self._entry_by_path = {
+                            e.path: e for e in insp.entries if e.is_db_table
+                        }
                         for d in insp.db_tables:
                             self.table_versions[d.table_type] = d.version
+                            self._tables_by_type.setdefault(d.table_type, []).append(d)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("Failed to index vanilla db.pack (%s): %s", cand, exc)
+
+    @classmethod
+    def get_cached(cls, game_data_dir: Optional[Path | str] = None) -> "VanillaGameDBIndex":
+        """Return a process-cached `VanillaGameDBIndex` keyed by `db.pack` path, size, and mtime."""
+        if game_data_dir is None:
+            return cls(None)
+        cand = Path(game_data_dir) / "db.pack"
+        if not cand.is_file():
+            return cls(None)
+        try:
+            st = cand.stat()
+            cache_key = (str(cand.resolve()), st.st_size, st.st_mtime_ns)
+        except OSError:
+            return cls(game_data_dir)
+
+        with _VANILLA_INDEX_CACHE_LOCK:
+            existing = _VANILLA_INDEX_CACHE.get(cache_key)
+            if existing is not None:
+                return existing
+        built = cls(game_data_dir)
+        with _VANILLA_INDEX_CACHE_LOCK:
+            _VANILLA_INDEX_CACHE[cache_key] = built
+        return built
 
     @property
     def is_loaded(self) -> bool:
@@ -1024,21 +1130,20 @@ class VanillaGameDBIndex:
         if not self.is_loaded or self._inspected is None or self.db_pack_path is None:
             return None
         cache_key = (table_type, column_name)
-        if cache_key in self._column_cache:
-            return self._column_cache[cache_key]
+        with self._cache_lock:
+            if cache_key in self._column_cache:
+                return self._column_cache[cache_key]
 
         if table_type not in self.table_versions:
-            self._column_cache[cache_key] = None
+            with self._cache_lock:
+                self._column_cache[cache_key] = None
             return None
 
-        entry_by_path = {e.path: e for e in self._inspected.entries if e.is_db_table}
         values: set[str] = set()
         decoded_any = False
-        for d in self._inspected.db_tables:
-            if d.table_type != table_type:
-                continue
+        for d in self._tables_by_type.get(table_type, ()):
             tdef = schema_db.get_version(table_type, d.version)
-            ent = entry_by_path.get(d.internal_path)
+            ent = self._entry_by_path.get(d.internal_path)
             if tdef is None or ent is None:
                 continue
             try:
@@ -1053,7 +1158,8 @@ class VanillaGameDBIndex:
                 continue
 
         result = values if decoded_any else None
-        self._column_cache[cache_key] = result
+        with self._cache_lock:
+            self._column_cache[cache_key] = result
         return result
 
     def find_dead_vanilla_foreign_keys(
@@ -1193,8 +1299,8 @@ class SchemaMigrator:
         self.schema_path = resolved_schema
         self.schema_db: Optional[RonSchemaDatabase] = None
         if self.schema_path is not None:
-            self.schema_db = RonSchemaDatabase.from_ron_file(self.schema_path)
-        self.vanilla_index = VanillaGameDBIndex(game_data_dir)
+            self.schema_db = RonSchemaDatabase.from_ron_file(self.schema_path, use_cache=True)
+        self.vanilla_index = VanillaGameDBIndex.get_cached(game_data_dir)
 
     def get_target_definition(
         self, table_type: str, mod_table_version: int = 0
@@ -1207,8 +1313,90 @@ class SchemaMigrator:
 
     def reload_schema(self, schema_path: Path | str) -> None:
         p = Path(schema_path).resolve()
-        self.schema_db = RonSchemaDatabase.from_ron_file(p)
+        self.schema_db = RonSchemaDatabase.from_ron_file(p, use_cache=True)
         self.schema_path = p
+
+    def needs_db_migration(self, pack_path: Path | str) -> Tuple[bool, str]:
+        """
+        Read-only pre-check to determine whether a `.pack` file requires DB migration,
+        manual review, or pack-type normalization (never modifies the file).
+
+        Returns `(needs_work, reason)`.
+        """
+        p = Path(pack_path)
+        inspected = parse_pack_file(p, inspect_db_headers=False)
+        if inspected.category == ModCategory.CATEGORY_C or inspected.header is None:
+            return True, inspected.error_message or "Category C / invalid PFH5"
+
+        # Category A (pure assets / Lua / movies): only needs work if pack type must be normalized
+        if inspected.category == ModCategory.CATEGORY_A:
+            cur_type = inspected.header.pack_type_id
+            if cur_type not in (int(PackType.MOD), int(PackType.MOVIE)):
+                return True, f"Pack type {PackType.label(cur_type)} needs normalization to Mod"
+            return False, "No DB tables (header type already valid)"
+
+        # Category B: inspect DB headers and check versions / dead vanilla FKs
+        if self.schema_db is None:
+            return True, "schema_wh3.ron not loaded (requires review)"
+
+        inspected = parse_pack_file(p, inspect_db_headers=True)
+        db_entry_by_path = {e.path: e for e in inspected.entries if e.is_db_table}
+
+        # Check pack type first
+        if inspected.header.pack_type_id not in (int(PackType.MOD), int(PackType.MOVIE)):
+            return True, "Pack type needs normalization to Mod"
+
+        # Pre-collect mod-defined keys for self-reference FK checks
+        mod_defined_keys: Dict[Tuple[str, str], set[str]] = {}
+        if self.vanilla_index.is_loaded:
+            for d_pre in inspected.db_tables:
+                ent_pre = db_entry_by_path.get(d_pre.internal_path)
+                def_pre = self.schema_db.get_version(d_pre.table_type, d_pre.version)
+                if ent_pre is None or def_pre is None or not d_pre.valid_binary_db:
+                    continue
+                try:
+                    dec_pre = decode_binary_db_table(
+                        read_packed_file_bytes(p, ent_pre, decompress=True), def_pre
+                    )
+                    for f_pre in def_pre.fields:
+                        if f_pre.is_key:
+                            bucket = mod_defined_keys.setdefault(
+                                (d_pre.table_type, f_pre.name), set()
+                            )
+                            for r_pre in dec_pre.rows:
+                                v_pre = r_pre.get(f_pre.name)
+                                if v_pre is not None:
+                                    bucket.add(str(v_pre))
+                except Exception:  # noqa: BLE001
+                    return True, f"Pre-decode failed for {d_pre.table_type}"
+
+        for db_info in inspected.db_tables:
+            if not db_info.valid_binary_db:
+                return True, f"Malformed binary DB header: {db_info.internal_path}"
+            target_def = self.get_target_definition(db_info.table_type, db_info.version)
+            if target_def is None:
+                return True, f"Unknown table `{db_info.table_type}`"
+            if db_info.version != target_def.version:
+                return True, f"{db_info.table_type} v{db_info.version} -> v{target_def.version}"
+
+            # Same version: verify binary decode + check for dead vanilla CA keys
+            entry = db_entry_by_path.get(db_info.internal_path)
+            if entry is None:
+                continue
+            try:
+                plain = read_packed_file_bytes(p, entry, decompress=True)
+                decoded = decode_binary_db_table(plain, target_def)
+            except Exception as exc:  # noqa: BLE001
+                return True, f"Decode check failed for {db_info.table_type}: {exc}"
+
+            if self.vanilla_index.is_loaded:
+                dead_fks = self.vanilla_index.find_dead_vanilla_foreign_keys(
+                    decoded.rows, target_def, self.schema_db, mod_defined_keys
+                )
+                if dead_fks:
+                    return True, f"{len(dead_fks)} dead vanilla FK(s) in {db_info.table_type}"
+
+        return False, f"All {len(inspected.db_tables)} DB table(s) already at target version with valid FKs"
 
     def update_schemas_via_rpfm_cli(self) -> bool:
         """Attempt `rpfm_cli --game warhammer_3 schemas update` when `rpfm_cli.exe` is present."""

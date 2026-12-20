@@ -24,6 +24,7 @@ import shutil
 import struct
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import BinaryIO, Dict, Iterable, List, Optional, Tuple
@@ -915,6 +916,7 @@ def discover_workshop_packs(
     workshop_dir: Path | str,
     compute_hashes: bool = False,
     inspect_db_headers: bool = True,
+    max_workers: int = 8,
 ) -> List[PackInspectionResult]:
     """
     Recursively scan `workshop_dir` (e.g. `H:\\SteamLibrary\\steamapps\\workshop\\content\\1142710`)
@@ -939,17 +941,25 @@ def discover_workshop_packs(
                 discovered.append((mod_id, full_path))
 
     discovered.sort(key=lambda item: (item[0], item[1].name.lower()))
-    results: List[PackInspectionResult] = []
-    for mod_id, p_path in discovered:
-        results.append(
-            parse_pack_file(
-                p_path,
-                workshop_mod_id=mod_id,
-                compute_pack_hash=compute_hashes,
-                inspect_db_headers=inspect_db_headers,
-            )
+    if not discovered:
+        return []
+
+    def _inspect_one(item: Tuple[str, Path]) -> PackInspectionResult:
+        mod_id, p_path = item
+        return parse_pack_file(
+            p_path,
+            workshop_mod_id=mod_id,
+            compute_pack_hash=compute_hashes,
+            inspect_db_headers=inspect_db_headers,
         )
-    return results
+
+    workers = max(1, min(int(max_workers), len(discovered)))
+    if workers == 1 or len(discovered) <= 4:
+        return [_inspect_one(item) for item in discovered]
+
+    # ThreadPoolExecutor.map preserves the deterministic sorted order of `discovered`
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        return list(executor.map(_inspect_one, discovered))
 
 
 def resolve_game_data_folder(

@@ -22,6 +22,7 @@ import sys
 import threading
 import time
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -254,6 +255,7 @@ class BatchUpdateOrchestrator:
         report_dir: Path | str = ".",
         auto_fetch_schema: bool = False,
         target_game_version: Optional[str] = None,
+        lazy_schema: bool = False,
     ) -> None:
         self.workshop_dir = Path(workshop_dir)
         resolved_data, self.is_real_game_dir = resolve_game_data_folder(
@@ -264,24 +266,57 @@ class BatchUpdateOrchestrator:
         self.game_data_dir = resolved_data
         self.vault_dir = Path(vault_dir).resolve()
         self.report_dir = Path(report_dir).resolve()
+        self._schema_path_arg = schema_path
+        self._rpfm_cli_path_arg = rpfm_cli_path
+        self._auto_fetch_schema = auto_fetch_schema
+        self._target_game_version_arg = target_game_version
 
         self.git_manager = ModGitManager(self.vault_dir)
-        self.schema_migrator = SchemaMigrator(
-            schema_path=schema_path,
-            rpfm_cli_path=rpfm_cli_path,
-            auto_fetch_schema=auto_fetch_schema,
-            game_data_dir=self.game_data_dir,
-        )
         self.reporter = MigrationReporter(self.report_dir)
-        self.target_game_version = resolve_target_game_version(
-            game_data_dir=self.game_data_dir,
-            explicit_version=target_game_version,
-            schema_version=(
-                self.schema_migrator.schema_db.schema_version
-                if self.schema_migrator.schema_db
-                else None
-            ),
-        )
+
+        if lazy_schema:
+            self._schema_migrator: Optional[SchemaMigrator] = None
+            self.target_game_version = resolve_target_game_version(
+                game_data_dir=self.game_data_dir,
+                explicit_version=target_game_version,
+                schema_version=None,
+            )
+        else:
+            self._schema_migrator = SchemaMigrator(
+                schema_path=schema_path,
+                rpfm_cli_path=rpfm_cli_path,
+                auto_fetch_schema=auto_fetch_schema,
+                game_data_dir=self.game_data_dir,
+            )
+            self.target_game_version = resolve_target_game_version(
+                game_data_dir=self.game_data_dir,
+                explicit_version=target_game_version,
+                schema_version=(
+                    self._schema_migrator.schema_db.schema_version
+                    if self._schema_migrator.schema_db
+                    else None
+                ),
+            )
+
+    @property
+    def schema_migrator(self) -> SchemaMigrator:
+        if self._schema_migrator is None:
+            self._schema_migrator = SchemaMigrator(
+                schema_path=self._schema_path_arg,
+                rpfm_cli_path=self._rpfm_cli_path_arg,
+                auto_fetch_schema=self._auto_fetch_schema,
+                game_data_dir=self.game_data_dir,
+            )
+            self.target_game_version = resolve_target_game_version(
+                game_data_dir=self.game_data_dir,
+                explicit_version=self._target_game_version_arg,
+                schema_version=(
+                    self._schema_migrator.schema_db.schema_version
+                    if self._schema_migrator.schema_db
+                    else None
+                ),
+            )
+        return self._schema_migrator
 
     def scan_mods(
         self,
@@ -307,6 +342,20 @@ class BatchUpdateOrchestrator:
             paired.append((item, status_cache[item.workshop_mod_id]))
         return paired
 
+    def _cleanup_stale_updated_artifacts(self, pack_filename: str) -> List[str]:
+        """Remove any redundant `*_UPDATED.pack` / `.png` left in `game_data_dir`."""
+        stale_pack = self.game_data_dir / format_updated_pack_filename(pack_filename)
+        stale_thumb = stale_pack.with_suffix(".png")
+        removed_stale: List[str] = []
+        for stale_item in (stale_pack, stale_thumb):
+            if stale_item.is_file():
+                try:
+                    stale_item.unlink()
+                    removed_stale.append(stale_item.name)
+                except OSError:
+                    pass
+        return removed_stale
+
     def run_batch_update(
         self,
         packs_to_process: Optional[List[PackInspectionResult]] = None,
@@ -316,18 +365,23 @@ class BatchUpdateOrchestrator:
         on_progress: Optional[ProgressCallback] = None,
         on_log: Optional[LogCallback] = None,
         cancel_event: Optional[threading.Event] = None,
+        max_workers: int = 4,
     ) -> Tuple[List[ModMigrationRecord], Path, Path]:
         """
         Execute the end-to-end batch update pipeline across all discovered (or supplied) packs.
+        Uses bounded per-mod parallelism with a large-pack disk-I/O semaphore (>= 500 MB) and
+        skips rebuilding multi-GB Git vaults for `No DB Changes` mods when `skip_unchanged_deploy=True`.
         Returns `(records, json_report_path, md_report_path)`.
         """
+        LARGE_PACK_THRESHOLD_BYTES = 500 * 1024 * 1024
+
         def emit_log(msg: str) -> None:
             logger.info(msg)
             if on_log:
                 on_log(msg)
 
         if packs_to_process is None:
-            paired = self.scan_mods(filter_mod_ids=filter_mod_ids, inspect_db_headers=True)
+            paired = self.scan_mods(filter_mod_ids=filter_mod_ids, inspect_db_headers=False)
             packs = [p for p, _st in paired]
         else:
             allowed = {str(m).strip() for m in filter_mod_ids} if filter_mod_ids else None
@@ -338,8 +392,9 @@ class BatchUpdateOrchestrator:
             ]
 
         total_packs = len(packs)
+        workers = max(1, min(int(max_workers), max(1, len({p.workshop_mod_id for p in packs}))))
         emit_log(
-            f"Starting batch run across {total_packs} .pack file(s) | "
+            f"Starting batch run across {total_packs} .pack file(s) ({workers} worker(s)) | "
             f"Target Data Dir: {self.game_data_dir} | "
             f"Schema: {self.schema_migrator.schema_path or 'None'}"
         )
@@ -349,13 +404,23 @@ class BatchUpdateOrchestrator:
             by_mod[p.workshop_mod_id].append(p)
 
         records: List[ModMigrationRecord] = []
+        progress_lock = threading.Lock()
         processed_idx = 0
         batch_ts = int(time.time())
+        large_io_sem = threading.Semaphore(1)
 
-        for mod_id in sorted(by_mod.keys()):
+        def record_and_report(rec: ModMigrationRecord, msg: str) -> None:
+            nonlocal processed_idx
+            with progress_lock:
+                processed_idx += 1
+                cur_idx = processed_idx
+                records.append(rec)
+                if on_progress:
+                    on_progress(cur_idx, total_packs, rec, msg)
+
+        def process_single_mod(mod_id: str) -> None:
             if cancel_event is not None and cancel_event.is_set():
-                emit_log("Batch run cancelled by user.")
-                break
+                return
 
             mod_packs = by_mod[mod_id]
             valid_packs = [p for p in mod_packs if p.category != ModCategory.CATEGORY_C]
@@ -363,7 +428,6 @@ class BatchUpdateOrchestrator:
 
             existing_git = self.git_manager.get_status(mod_id)
             for bad_pack in corrupted_packs:
-                processed_idx += 1
                 err_msg = bad_pack.error_message or "Corrupted or non-PFH5 packfile"
                 emit_log(f"[SKIP/ERROR] Mod {mod_id} ({bad_pack.pack_filename}): {err_msg}")
                 rec = ModMigrationRecord(
@@ -383,187 +447,254 @@ class BatchUpdateOrchestrator:
                     git_total_commits=existing_git.total_commits,
                     message=err_msg,
                 )
-                records.append(rec)
-                if on_progress:
-                    on_progress(processed_idx, total_packs, rec, err_msg)
+                record_and_report(rec, err_msg)
 
             if not valid_packs:
-                continue
+                return
 
-            try:
-                repo_dir, pre_git_status, upstream_updated = (
-                    self.git_manager.ensure_baseline_or_sync_upstream(
-                        mod_id=mod_id,
-                        workshop_pack_paths=[p.pack_path for p in valid_packs],
-                    )
-                )
-                if upstream_updated:
-                    emit_log(
-                        f"[GIT] Mod {mod_id}: Upstream Workshop change imported via `workshop-upstream` -> `main`."
-                    )
-                elif pre_git_status.total_commits == 1:
-                    emit_log(
-                        f"[GIT] Mod {mod_id}: Initialized baseline commit ({pre_git_status.short_commit})."
-                    )
-            except Exception as exc:  # noqa: BLE001
-                err_text = f"Git vault error: {exc}"
-                emit_log(f"[ERROR] Mod {mod_id}: {err_text}")
+            # Fast read-only pre-check: skip rebuilding multi-GB Git vaults for unchanged mods
+            if skip_unchanged_deploy:
+                precheck_reasons: Dict[str, Tuple[bool, str]] = {}
+                any_needs_work = False
                 for vp in valid_packs:
-                    processed_idx += 1
-                    rec = ModMigrationRecord(
-                        workshop_mod_id=mod_id,
-                        pack_filename=vp.pack_filename,
-                        category=vp.category.value,
-                        pack_type=vp.header.pack_type_name if vp.header else "Mod",
-                        contents_summary=vp.contents_summary,
-                        db_count=vp.db_count,
-                        lua_count=vp.lua_count,
-                        asset_count=vp.ui_count + vp.asset_count,
-                        migration_status=MigrationStatus.ERROR,
-                        message=err_text,
-                    )
-                    records.append(rec)
-                    if on_progress:
-                        on_progress(processed_idx, total_packs, rec, err_text)
-                continue
+                    needs_work, reason = self.schema_migrator.needs_db_migration(vp.pack_path)
+                    precheck_reasons[vp.pack_filename] = (needs_work, reason)
+                    if needs_work:
+                        any_needs_work = True
 
-            pack_outcomes = []
-            any_pack_succeeded = False
-            for vp in valid_packs:
-                vault_pack_path = repo_dir / vp.pack_filename
-                try:
-                    outcome = self.schema_migrator.migrate_pack(
-                        vault_pack_path, target_timestamp=batch_ts
-                    )
-                    pack_outcomes.append((vp, vault_pack_path, outcome, None))
-                    if outcome.status != MigrationStatus.ERROR:
-                        any_pack_succeeded = True
-                except Exception as exc:  # noqa: BLE001
-                    pack_outcomes.append((vp, vault_pack_path, None, str(exc)))
-
-            post_git_status = pre_git_status
-            created_tag = pre_git_status.latest_tag
-            if any_pack_succeeded:
-                try:
-                    post_git_status, created_tag, committed = self.git_manager.commit_migrated_mod(
-                        mod_id=mod_id
-                    )
-                    if committed:
-                        emit_log(
-                            f"[GIT] Mod {mod_id}: Committed migration ({post_git_status.short_commit}) "
-                            f"with tag `{created_tag}`."
+                if not any_needs_work:
+                    for vp in valid_packs:
+                        removed_stale = (
+                            self._cleanup_stale_updated_artifacts(vp.pack_filename)
+                            if deploy_to_game
+                            else []
                         )
-                except Exception as exc:  # noqa: BLE001
-                    emit_log(f"[ERROR] Mod {mod_id}: Post-migration Git commit failed: {exc}")
-
-            for vp, vault_pack_path, outcome, exc_msg in pack_outcomes:
-                processed_idx += 1
-                if exc_msg is not None or outcome is None:
-                    msg = f"Migration failed: {exc_msg}"
-                    emit_log(f"[ERROR] Mod {mod_id} ({vp.pack_filename}): {msg}")
-                    rec = ModMigrationRecord(
-                        workshop_mod_id=mod_id,
-                        pack_filename=vp.pack_filename,
-                        category=vp.category.value,
-                        pack_type=vp.header.pack_type_name if vp.header else "Mod",
-                        contents_summary=vp.contents_summary,
-                        db_count=vp.db_count,
-                        lua_count=vp.lua_count,
-                        asset_count=vp.ui_count + vp.asset_count,
-                        migration_status=MigrationStatus.ERROR,
-                        git_commit_hash=post_git_status.current_commit,
-                        git_short_hash=post_git_status.short_commit,
-                        git_tag=created_tag,
-                        git_total_commits=post_git_status.total_commits,
-                        upstream_updated=upstream_updated,
-                        message=msg,
-                    )
-                    records.append(rec)
-                    if on_progress:
-                        on_progress(processed_idx, total_packs, rec, msg)
-                    continue
-
-                deployed_str = ""
-                status_val = outcome.status
-                msg = outcome.message
-
-                if deploy_to_game and status_val != MigrationStatus.ERROR:
-                    if skip_unchanged_deploy and status_val == MigrationStatus.NO_DB_CHANGES:
-                        # Clean up any redundant *_UPDATED.pack / .png left in game data from earlier runs
-                        stale_pack = self.game_data_dir / format_updated_pack_filename(vp.pack_filename)
-                        stale_thumb = stale_pack.with_suffix(".png")
-                        removed_stale: List[str] = []
-                        for stale_item in (stale_pack, stale_thumb):
-                            if stale_item.is_file():
-                                try:
-                                    stale_item.unlink()
-                                    removed_stale.append(stale_item.name)
-                                except OSError:
-                                    pass
                         cleanup_note = (
                             f"; removed redundant {', '.join(removed_stale)}"
                             if removed_stale
                             else ""
                         )
-                        msg = f"{msg} — skipped duplicate deploy (original Workshop pack is already compatible){cleanup_note}"
-                        emit_log(
-                            f"[SKIP-DEPLOY] Mod {mod_id}: `{vp.pack_filename}` has No DB Changes (use original){cleanup_note}"
+                        _nw, reason = precheck_reasons[vp.pack_filename]
+                        msg = (
+                            f"{reason} — skipped vault rebuild & duplicate deploy "
+                            f"(original Workshop pack is already compatible){cleanup_note}"
                         )
-                    else:
-                        try:
-                            deployed_file = deploy_pack_to_game_data(
-                                vault_pack_path=vault_pack_path,
-                                game_data_dir=self.game_data_dir,
-                                workshop_dir=self.workshop_dir,
+                        emit_log(
+                            f"[SKIP-UNCHANGED] Mod {mod_id}: `{vp.pack_filename}` ({reason}){cleanup_note}"
+                        )
+                        rec = ModMigrationRecord(
+                            workshop_mod_id=mod_id,
+                            pack_filename=vp.pack_filename,
+                            category=vp.category.value,
+                            pack_type=vp.header.pack_type_name if vp.header else "Mod",
+                            contents_summary=vp.contents_summary,
+                            db_count=vp.db_count,
+                            lua_count=vp.lua_count,
+                            asset_count=vp.ui_count + vp.asset_count,
+                            migration_status=MigrationStatus.NO_DB_CHANGES,
+                            engine_used="precheck-unchanged",
+                            git_commit_hash=existing_git.current_commit,
+                            git_short_hash=existing_git.short_commit,
+                            git_tag=existing_git.latest_tag,
+                            git_total_commits=existing_git.total_commits,
+                            old_timestamp=vp.header.timestamp if vp.header else 0,
+                            new_timestamp=vp.header.timestamp if vp.header else 0,
+                            message=msg,
+                        )
+                        record_and_report(rec, msg)
+                    return
+
+            if cancel_event is not None and cancel_event.is_set():
+                return
+
+            total_mod_bytes = sum(p.file_size for p in valid_packs)
+            is_large_mod = total_mod_bytes >= LARGE_PACK_THRESHOLD_BYTES
+            if is_large_mod:
+                large_io_sem.acquire()
+            try:
+                if cancel_event is not None and cancel_event.is_set():
+                    return
+
+                try:
+                    repo_dir, pre_git_status, upstream_updated = (
+                        self.git_manager.ensure_baseline_or_sync_upstream(
+                            mod_id=mod_id,
+                            workshop_pack_paths=[p.pack_path for p in valid_packs],
+                        )
+                    )
+                    if upstream_updated:
+                        emit_log(
+                            f"[GIT] Mod {mod_id}: Upstream Workshop change imported via `workshop-upstream` -> `main`."
+                        )
+                    elif pre_git_status.total_commits == 1:
+                        emit_log(
+                            f"[GIT] Mod {mod_id}: Initialized baseline commit ({pre_git_status.short_commit})."
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    err_text = f"Git vault error: {exc}"
+                    emit_log(f"[ERROR] Mod {mod_id}: {err_text}")
+                    for vp in valid_packs:
+                        rec = ModMigrationRecord(
+                            workshop_mod_id=mod_id,
+                            pack_filename=vp.pack_filename,
+                            category=vp.category.value,
+                            pack_type=vp.header.pack_type_name if vp.header else "Mod",
+                            contents_summary=vp.contents_summary,
+                            db_count=vp.db_count,
+                            lua_count=vp.lua_count,
+                            asset_count=vp.ui_count + vp.asset_count,
+                            migration_status=MigrationStatus.ERROR,
+                            message=err_text,
+                        )
+                        record_and_report(rec, err_text)
+                    return
+
+                pack_outcomes = []
+                any_pack_succeeded = False
+                for vp in valid_packs:
+                    vault_pack_path = repo_dir / vp.pack_filename
+                    try:
+                        outcome = self.schema_migrator.migrate_pack(
+                            vault_pack_path, target_timestamp=batch_ts
+                        )
+                        pack_outcomes.append((vp, vault_pack_path, outcome, None))
+                        if outcome.status != MigrationStatus.ERROR:
+                            any_pack_succeeded = True
+                    except Exception as exc:  # noqa: BLE001
+                        pack_outcomes.append((vp, vault_pack_path, None, str(exc)))
+
+                post_git_status = pre_git_status
+                created_tag = pre_git_status.latest_tag
+                if any_pack_succeeded:
+                    try:
+                        post_git_status, created_tag, committed = (
+                            self.git_manager.commit_migrated_mod(mod_id=mod_id)
+                        )
+                        if committed:
+                            emit_log(
+                                f"[GIT] Mod {mod_id}: Committed migration ({post_git_status.short_commit}) "
+                                f"with tag `{created_tag}`."
                             )
-                            deployed_str = str(deployed_file)
-                            thumb_note = ""
+                    except Exception as exc:  # noqa: BLE001
+                        emit_log(f"[ERROR] Mod {mod_id}: Post-migration Git commit failed: {exc}")
+
+                for vp, vault_pack_path, outcome, exc_msg in pack_outcomes:
+                    if exc_msg is not None or outcome is None:
+                        msg = f"Migration failed: {exc_msg}"
+                        emit_log(f"[ERROR] Mod {mod_id} ({vp.pack_filename}): {msg}")
+                        rec = ModMigrationRecord(
+                            workshop_mod_id=mod_id,
+                            pack_filename=vp.pack_filename,
+                            category=vp.category.value,
+                            pack_type=vp.header.pack_type_name if vp.header else "Mod",
+                            contents_summary=vp.contents_summary,
+                            db_count=vp.db_count,
+                            lua_count=vp.lua_count,
+                            asset_count=vp.ui_count + vp.asset_count,
+                            migration_status=MigrationStatus.ERROR,
+                            git_commit_hash=post_git_status.current_commit,
+                            git_short_hash=post_git_status.short_commit,
+                            git_tag=created_tag,
+                            git_total_commits=post_git_status.total_commits,
+                            upstream_updated=upstream_updated,
+                            message=msg,
+                        )
+                        record_and_report(rec, msg)
+                        continue
+
+                    deployed_str = ""
+                    status_val = outcome.status
+                    msg = outcome.message
+
+                    if deploy_to_game and status_val != MigrationStatus.ERROR:
+                        if skip_unchanged_deploy and status_val == MigrationStatus.NO_DB_CHANGES:
+                            removed_stale = self._cleanup_stale_updated_artifacts(vp.pack_filename)
+                            cleanup_note = (
+                                f"; removed redundant {', '.join(removed_stale)}"
+                                if removed_stale
+                                else ""
+                            )
+                            msg = (
+                                f"{msg} — skipped duplicate deploy "
+                                f"(original Workshop pack is already compatible){cleanup_note}"
+                            )
+                            emit_log(
+                                f"[SKIP-DEPLOY] Mod {mod_id}: `{vp.pack_filename}` has No DB Changes (use original){cleanup_note}"
+                            )
+                        else:
                             try:
-                                deployed_thumb = deploy_updated_thumbnail(
-                                    workshop_pack_path=vp.pack_path,
-                                    deployed_pack_path=deployed_file,
-                                    game_version=self.target_game_version,
+                                deployed_file = deploy_pack_to_game_data(
+                                    vault_pack_path=vault_pack_path,
+                                    game_data_dir=self.game_data_dir,
                                     workshop_dir=self.workshop_dir,
                                 )
-                                if deployed_thumb is not None:
-                                    thumb_note = f" + thumbnail `{deployed_thumb.name}` [UPDATED_{self.target_game_version}]"
-                            except Exception as thumb_exc:  # noqa: BLE001
+                                deployed_str = str(deployed_file)
+                                thumb_note = ""
+                                try:
+                                    deployed_thumb = deploy_updated_thumbnail(
+                                        workshop_pack_path=vp.pack_path,
+                                        deployed_pack_path=deployed_file,
+                                        game_version=self.target_game_version,
+                                        workshop_dir=self.workshop_dir,
+                                    )
+                                    if deployed_thumb is not None:
+                                        thumb_note = f" + thumbnail `{deployed_thumb.name}` [UPDATED_{self.target_game_version}]"
+                                except Exception as thumb_exc:  # noqa: BLE001
+                                    emit_log(
+                                        f"[WARN] Mod {mod_id}: Thumbnail generation skipped: {thumb_exc}"
+                                    )
                                 emit_log(
-                                    f"[WARN] Mod {mod_id}: Thumbnail generation skipped: {thumb_exc}"
+                                    f"[DEPLOY] Mod {mod_id}: `{vp.pack_filename}` -> `{deployed_file.name}`{thumb_note} ({status_val.value})"
                                 )
-                            emit_log(
-                                f"[DEPLOY] Mod {mod_id}: `{vp.pack_filename}` -> `{deployed_file.name}`{thumb_note} ({status_val.value})"
-                            )
-                        except Exception as deploy_exc:  # noqa: BLE001
-                            status_val = MigrationStatus.ERROR
-                            msg = f"Deployment failed: {deploy_exc}"
-                            emit_log(f"[ERROR] Mod {mod_id}: {msg}")
+                            except Exception as deploy_exc:  # noqa: BLE001
+                                status_val = MigrationStatus.ERROR
+                                msg = f"Deployment failed: {deploy_exc}"
+                                emit_log(f"[ERROR] Mod {mod_id}: {msg}")
 
-                rec = ModMigrationRecord(
-                    workshop_mod_id=mod_id,
-                    pack_filename=vp.pack_filename,
-                    category=vp.category.value,
-                    pack_type=outcome.pack_type_name,
-                    contents_summary=vp.contents_summary,
-                    db_count=vp.db_count,
-                    lua_count=vp.lua_count,
-                    asset_count=vp.ui_count + vp.asset_count,
-                    migration_status=status_val,
-                    engine_used=outcome.engine_used,
-                    git_commit_hash=post_git_status.current_commit,
-                    git_short_hash=post_git_status.short_commit,
-                    git_tag=created_tag,
-                    git_total_commits=post_git_status.total_commits,
-                    upstream_updated=upstream_updated,
-                    deployed_path=deployed_str,
-                    old_timestamp=outcome.old_timestamp,
-                    new_timestamp=outcome.new_timestamp,
-                    message=msg,
-                    table_notes=outcome.table_notes,
-                )
-                records.append(rec)
-                if on_progress:
-                    on_progress(processed_idx, total_packs, rec, msg)
+                    rec = ModMigrationRecord(
+                        workshop_mod_id=mod_id,
+                        pack_filename=vp.pack_filename,
+                        category=vp.category.value,
+                        pack_type=outcome.pack_type_name,
+                        contents_summary=vp.contents_summary,
+                        db_count=vp.db_count,
+                        lua_count=vp.lua_count,
+                        asset_count=vp.ui_count + vp.asset_count,
+                        migration_status=status_val,
+                        engine_used=outcome.engine_used,
+                        git_commit_hash=post_git_status.current_commit,
+                        git_short_hash=post_git_status.short_commit,
+                        git_tag=created_tag,
+                        git_total_commits=post_git_status.total_commits,
+                        upstream_updated=upstream_updated,
+                        deployed_path=deployed_str,
+                        old_timestamp=outcome.old_timestamp,
+                        new_timestamp=outcome.new_timestamp,
+                        message=msg,
+                        table_notes=outcome.table_notes,
+                    )
+                    record_and_report(rec, msg)
+            finally:
+                if is_large_mod:
+                    large_io_sem.release()
+
+        sorted_mod_ids = sorted(by_mod.keys())
+        if workers == 1 or len(sorted_mod_ids) <= 1:
+            for mod_id in sorted_mod_ids:
+                if cancel_event is not None and cancel_event.is_set():
+                    emit_log("Batch run cancelled by user.")
+                    break
+                process_single_mod(mod_id)
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                futures = [executor.submit(process_single_mod, mid) for mid in sorted_mod_ids]
+                for fut in as_completed(futures):
+                    fut.result()
+            if cancel_event is not None and cancel_event.is_set():
+                emit_log("Batch run cancelled by user.")
+
+        # Deterministic report ordering regardless of worker completion order
+        records.sort(key=lambda r: (r.workshop_mod_id, r.pack_filename.lower()))
 
         # Sync human-readable mod titles & authors into WH3-Mod-Manager (`wh3mm/config.json`)
         deployed_pairs = {
@@ -640,6 +771,7 @@ def run_headless_cli(args: argparse.Namespace) -> int:
         rpfm_cli_path=args.rpfm_cli_path,
         report_dir=args.report_dir,
         auto_fetch_schema=False,
+        lazy_schema=bool(args.scan_only or args.rollback or args.list_commits),
     )
 
     if args.list_commits:
@@ -706,6 +838,7 @@ def run_headless_cli(args: argparse.Namespace) -> int:
         filter_mod_ids=args.mod_id,
         deploy_to_game=not args.no_deploy,
         skip_unchanged_deploy=not args.deploy_unchanged,
+        max_workers=args.workers,
     )
 
     updated_n = sum(1 for r in records if r.migration_status == MigrationStatus.UPDATED)
@@ -1533,6 +1666,8 @@ def launch_gui(args: argparse.Namespace) -> int:
             self._discovered: List[Tuple[PackInspectionResult, ModGitStatus]] = []
             self._records_by_key: Dict[Tuple[str, str], ModMigrationRecord] = {}
             self._row_widgets: Dict[Tuple[str, str], Dict[str, Any]] = {}
+            self._visible_row_keys: set[Tuple[str, str]] = set()
+            self._search_after_id: Optional[str] = None
 
             self._build_layout()
             self.after(100, self._poll_ui_queue)
@@ -1618,7 +1753,7 @@ def launch_gui(args: argparse.Namespace) -> int:
                 variable=self.filter_var,
                 values=FILTER_MODES,
                 width=185,
-                command=lambda _v: self._rebuild_table_rows(),
+                command=lambda _v: self._apply_table_view(reset_scroll=True),
             ).grid(row=0, column=4, padx=6, pady=8)
 
             search_entry = ctk.CTkEntry(
@@ -1628,7 +1763,7 @@ def launch_gui(args: argparse.Namespace) -> int:
                 width=240,
             )
             search_entry.grid(row=0, column=5, padx=6, pady=8, sticky="ew")
-            search_entry.bind("<KeyRelease>", lambda _e: self._rebuild_table_rows())
+            search_entry.bind("<KeyRelease>", lambda _e: self._schedule_table_refresh())
 
             self.kpi_lbl = ctk.CTkLabel(
                 bar,
@@ -1700,7 +1835,7 @@ def launch_gui(args: argparse.Namespace) -> int:
                 self._sort_col = col_key
                 self._sort_desc = False
             self._refresh_header_sort_indicators()
-            self._rebuild_table_rows()
+            self._apply_table_view(reset_scroll=False)
 
         def _refresh_header_sort_indicators(self) -> None:
             arrow = " ▼" if self._sort_desc else " ▲"
@@ -1747,7 +1882,7 @@ def launch_gui(args: argparse.Namespace) -> int:
                 row=row, column=col_start + 2, padx=(2, 8), pady=5
             )
 
-        def _make_orchestrator(self) -> BatchUpdateOrchestrator:
+        def _make_orchestrator(self, lazy_schema: bool = False) -> BatchUpdateOrchestrator:
             return BatchUpdateOrchestrator(
                 workshop_dir=self.workshop_var.get().strip(),
                 game_data_dir=self.gamedata_var.get().strip() or None,
@@ -1756,6 +1891,7 @@ def launch_gui(args: argparse.Namespace) -> int:
                 rpfm_cli_path=self.rpfm_var.get().strip() or None,
                 report_dir=".",
                 auto_fetch_schema=False,
+                lazy_schema=lazy_schema,
             )
 
         def _set_busy(self, busy: bool, status_text: str = "") -> None:
@@ -1786,7 +1922,7 @@ def launch_gui(args: argparse.Namespace) -> int:
             status_val = effective_row_status(pack, rec)
 
             if status_val == MigrationStatus.UPDATED.value and rec is not None:
-                orch = self._make_orchestrator()
+                orch = self._make_orchestrator(lazy_schema=True)
                 diff_txt = orch.git_manager.get_manifest_diff(pack.workshop_mod_id)
                 UpdatedSummaryDialog(self, rec, diff_txt)
                 return
@@ -1796,7 +1932,7 @@ def launch_gui(args: argparse.Namespace) -> int:
                 return
 
             if status_val == MigrationStatus.NO_DB_CHANGES.value and rec is not None:
-                orch = self._make_orchestrator()
+                orch = self._make_orchestrator(lazy_schema=True)
                 diff_txt = orch.git_manager.get_manifest_diff(pack.workshop_mod_id)
                 UpdatedSummaryDialog(self, rec, diff_txt)
                 return
@@ -1892,8 +2028,8 @@ def launch_gui(args: argparse.Namespace) -> int:
 
             def worker() -> None:
                 try:
-                    orch = self._make_orchestrator()
-                    paired = orch.scan_mods(inspect_db_headers=True)
+                    orch = self._make_orchestrator(lazy_schema=True)
+                    paired = orch.scan_mods(inspect_db_headers=False)
                     hydrated = orch.reporter.load_records_map()
                     self._ui_queue.put(("scan_done", (paired, hydrated)))
                 except Exception as exc:  # noqa: BLE001
@@ -1926,6 +2062,7 @@ def launch_gui(args: argparse.Namespace) -> int:
                         ),
                         on_log=lambda line: self._ui_queue.put(("log", line)),
                         cancel_event=self._cancel_event,
+                        max_workers=args.workers,
                     )
                     self._ui_queue.put(("batch_done", (records, json_p, md_p)))
                 except Exception as exc:  # noqa: BLE001
@@ -1936,7 +2073,7 @@ def launch_gui(args: argparse.Namespace) -> int:
         def open_rollback_dialog(self, mod_id: str, pack_filename: str) -> None:
             if self._worker_running:
                 return
-            orch = self._make_orchestrator()
+            orch = self._make_orchestrator(lazy_schema=True)
             commits = orch.git_manager.list_commits(mod_id)
             if not commits:
                 messagebox.showwarning(
@@ -1953,7 +2090,7 @@ def launch_gui(args: argparse.Namespace) -> int:
 
             def worker() -> None:
                 try:
-                    orch = self._make_orchestrator()
+                    orch = self._make_orchestrator(lazy_schema=True)
                     st, deployed = orch.rollback_mod(
                         mod_id=mod_id,
                         commit_or_tag=target_ref,
@@ -2006,9 +2143,9 @@ def launch_gui(args: argparse.Namespace) -> int:
                         self.progress_bar.set(1.0)
                         if (
                             self._sort_col in {"status", "git_commit", "commits", "rollback"}
-                            or self.filter_var.get() in {"Pending", "Updated", "Manual Review", "Errors / Category C"}
+                            or self.filter_var.get() in {"Pending", "Updated", "Manual Review", "Errors / Category C", "No DB Changes"}
                         ):
-                            self._rebuild_table_rows()
+                            self._apply_table_view(reset_scroll=False)
                         self._set_busy(False, f"Completed ({len(records)} packs)")
                         self._append_log(f"Saved reports -> {json_p.name} & {md_p.name}")
                     elif kind == "manual_resolved":
@@ -2077,19 +2214,29 @@ def launch_gui(args: argparse.Namespace) -> int:
                 descending=self._sort_desc,
             )
 
+        def _schedule_table_refresh(self, delay_ms: int = 200) -> None:
+            """Debounce search keystrokes so filtering runs once after the user pauses typing."""
+            if self._search_after_id is not None:
+                try:
+                    self.after_cancel(self._search_after_id)
+                except Exception:  # noqa: BLE001
+                    pass
+            self._search_after_id = self.after(
+                delay_ms, lambda: self._apply_table_view(reset_scroll=True)
+            )
+
         def _rebuild_table_rows(self) -> None:
+            """Build the pooled row widgets once per scan, then display them in sorted/filtered order."""
             for child in self.table_scroll.winfo_children():
                 child.destroy()
             self._row_widgets.clear()
+            self._visible_row_keys.clear()
 
-            visible = self._filtered_and_sorted_packs()
-            for r_idx, (pack, git_st) in enumerate(visible):
+            for pack, git_st in self._discovered:
                 key = (pack.workshop_mod_id, pack.pack_filename)
                 rec = self._records_by_key.get(key)
-                bg = "#23272E" if r_idx % 2 == 0 else "#1E2228"
 
-                row_frame = ctk.CTkFrame(self.table_scroll, fg_color=bg, corner_radius=4)
-                row_frame.grid(row=r_idx, column=0, columnspan=8, padx=2, pady=1, sticky="ew")
+                row_frame = ctk.CTkFrame(self.table_scroll, fg_color="#23272E", corner_radius=4)
                 row_frame.grid_columnconfigure(1, weight=1)
 
                 ctk.CTkLabel(row_frame, text=pack.workshop_mod_id, width=135, anchor="w").grid(
@@ -2149,11 +2296,60 @@ def launch_gui(args: argparse.Namespace) -> int:
                 rb_btn.grid(row=0, column=7, padx=6, pady=4)
 
                 self._row_widgets[key] = {
+                    "frame": row_frame,
+                    "bg": "#23272E",
                     "status_btn": status_btn,
                     "commit_lbl": commit_lbl,
                     "commits_lbl": commits_lbl,
                     "rb_btn": rb_btn,
                 }
+
+            self._apply_table_view(reset_scroll=True)
+
+        def _apply_table_view(self, reset_scroll: bool = False) -> None:
+            """Filter and reorder pooled row frames instantaneously via `grid_remove()` / `grid()`."""
+            self._search_after_id = None
+            if not self._row_widgets and self._discovered:
+                self._rebuild_table_rows()
+                return
+
+            visible = self._filtered_and_sorted_packs()
+            new_visible_keys: set[Tuple[str, str]] = set()
+
+            for r_idx, (pack, git_st) in enumerate(visible):
+                key = (pack.workshop_mod_id, pack.pack_filename)
+                widgets = self._row_widgets.get(key)
+                if widgets is None:
+                    continue
+                new_visible_keys.add(key)
+
+                # Update row striping only when it actually changed
+                desired_bg = "#23272E" if r_idx % 2 == 0 else "#1E2228"
+                if widgets["bg"] != desired_bg:
+                    widgets["frame"].configure(fg_color=desired_bg)
+                    widgets["bg"] = desired_bg
+
+                # Refresh mutable status/git cells in case a record changed
+                rec = self._records_by_key.get(key)
+                if rec is not None:
+                    self._refresh_single_row(key, rec)
+
+                widgets["frame"].grid(
+                    row=r_idx, column=0, columnspan=8, padx=2, pady=1, sticky="ew"
+                )
+
+            # Hide rows that are no longer visible without destroying their widgets
+            for old_key in self._visible_row_keys - new_visible_keys:
+                old_w = self._row_widgets.get(old_key)
+                if old_w is not None:
+                    old_w["frame"].grid_remove()
+            self._visible_row_keys = new_visible_keys
+
+            if reset_scroll:
+                try:
+                    self.table_scroll._parent_canvas.yview_moveto(0.0)
+                except Exception:  # noqa: BLE001
+                    pass
 
         def _refresh_single_row(
             self, key: Tuple[str, str], rec: ModMigrationRecord
@@ -2283,6 +2479,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--deploy-unchanged",
         action="store_true",
         help="Also deploy *_UPDATED.pack copies for 'No DB Changes' mods (disabled by default to avoid duplicates).",
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=4,
+        metavar="N",
+        help="Maximum parallel worker threads for batch updates (default: 4).",
     )
     parser.add_argument(
         "--workshop-dir",

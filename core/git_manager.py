@@ -158,11 +158,152 @@ class ModGitManager:
         repo_dir = self.mod_repo_dir(mod_id)
         return (repo_dir / ".git").is_dir()
 
+    def _read_packed_refs(self, git_dir: Path) -> Tuple[Dict[str, str], List[Tuple[str, str]]]:
+        """Parse `.git/packed-refs` into `(ref_map, tags)` when present."""
+        packed = git_dir / "packed-refs"
+        ref_map: Dict[str, str] = {}
+        tags: List[Tuple[str, str]] = []
+        if not packed.is_file():
+            return ref_map, tags
+        try:
+            for line in packed.read_text(encoding="utf-8", errors="replace").splitlines():
+                s = line.strip()
+                if not s or s.startswith("#") or s.startswith("^"):
+                    continue
+                parts = s.split(" ", 1)
+                if len(parts) != 2:
+                    continue
+                sha, ref_name = parts
+                if len(sha) == 40:
+                    ref_map[ref_name] = sha
+                    if ref_name.startswith("refs/tags/"):
+                        tags.append((ref_name[len("refs/tags/") :], sha))
+        except OSError:
+            pass
+        return ref_map, tags
+
+    def _get_status_fast(self, repo_dir: Path, mod_id: str) -> Optional[ModGitStatus]:
+        """
+        Read current Git status directly from `.git/` files without spawning `git.exe`.
+        Returns `None` if the repository layout is unusual and should fall back to subprocess `git`.
+        """
+        git_dir = repo_dir / ".git"
+        head_file = git_dir / "HEAD"
+        if not head_file.is_file():
+            return None
+
+        try:
+            head_raw = head_file.read_text(encoding="utf-8", errors="replace").strip()
+            if not head_raw:
+                return None
+
+            packed_map: Dict[str, str] = {}
+            packed_tags: List[Tuple[str, str]] = []
+            packed_loaded = False
+
+            if head_raw.startswith("ref: "):
+                ref_name = head_raw[5:].strip()
+                branch = (
+                    ref_name[len("refs/heads/") :]
+                    if ref_name.startswith("refs/heads/")
+                    else ref_name
+                )
+                ref_file = git_dir / Path(*ref_name.split("/"))
+                if ref_file.is_file():
+                    full_hash = ref_file.read_text(encoding="utf-8", errors="replace").strip()
+                else:
+                    packed_map, packed_tags = self._read_packed_refs(git_dir)
+                    packed_loaded = True
+                    full_hash = packed_map.get(ref_name, "")
+                if len(full_hash) != 40:
+                    return None
+            else:
+                if len(head_raw) != 40:
+                    return None
+                full_hash = head_raw
+                branch = "HEAD"
+
+            # Collect tags sorted by mtime descending (matches `--sort=-creatordate` for lightweight tags)
+            tag_items: List[Tuple[float, str]] = []
+            seen_tags: set[str] = set()
+            tags_dir = git_dir / "refs" / "tags"
+            if tags_dir.is_dir():
+                for tag_path in tags_dir.rglob("*"):
+                    if tag_path.is_file():
+                        rel_name = tag_path.relative_to(tags_dir).as_posix()
+                        try:
+                            mtime = tag_path.stat().st_mtime
+                        except OSError:
+                            mtime = 0.0
+                        tag_items.append((mtime, rel_name))
+                        seen_tags.add(rel_name)
+
+            if not packed_loaded and (git_dir / "packed-refs").is_file():
+                _pm, packed_tags = self._read_packed_refs(git_dir)
+                packed_loaded = True
+            for tag_name, _sha in packed_tags:
+                if tag_name not in seen_tags:
+                    tag_items.append((0.0, tag_name))
+                    seen_tags.add(tag_name)
+
+            tag_items.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            tags = [name for _m, name in tag_items]
+
+            # Count commits and find root baseline from reflogs (fallback to subprocess if missing)
+            log_head = git_dir / "logs" / "HEAD"
+            if not log_head.is_file():
+                return None
+
+            seen_commits: set[str] = set()
+            baseline = ""
+            # Scan HEAD log + all branch logs so `--all` count matches `git rev-list --count --all`
+            log_files: List[Path] = [log_head]
+            heads_log_dir = git_dir / "logs" / "refs" / "heads"
+            if heads_log_dir.is_dir():
+                for lf in heads_log_dir.rglob("*"):
+                    if lf.is_file():
+                        log_files.append(lf)
+
+            for lf in log_files:
+                for line in lf.read_text(encoding="utf-8", errors="replace").splitlines():
+                    parts = line.split(" ", 2)
+                    if len(parts) < 2:
+                        continue
+                    old_sha, new_sha = parts[0], parts[1]
+                    if len(new_sha) == 40 and not new_sha.startswith("0000000000"):
+                        seen_commits.add(new_sha)
+                        if old_sha == "0" * 40 and not baseline:
+                            baseline = new_sha
+
+            if not seen_commits:
+                return None
+            # For detached HEAD after rollback, make sure current HEAD is included
+            seen_commits.add(full_hash)
+
+            return ModGitStatus(
+                mod_id=mod_id,
+                repo_dir=repo_dir,
+                initialized=True,
+                current_commit=full_hash,
+                short_commit=full_hash[:7],
+                current_branch=branch,
+                total_commits=len(seen_commits),
+                baseline_commit=baseline or full_hash,
+                latest_tag=tags[0] if tags else "",
+                tags=tags,
+            )
+        except Exception:  # noqa: BLE001
+            return None
+
     def get_status(self, mod_id: str) -> ModGitStatus:
         """Inspect current commit hash, commit count, branch, and tags for `mod_id`."""
         repo_dir = self.mod_repo_dir(mod_id)
         if not (repo_dir / ".git").is_dir():
             return ModGitStatus(mod_id=mod_id, repo_dir=repo_dir, initialized=False)
+
+        fast = self._get_status_fast(repo_dir, mod_id)
+        if fast is not None:
+            return fast
 
         head_res = self._run_git(repo_dir, ["rev-parse", "HEAD"], check=False)
         if head_res.returncode != 0:
@@ -366,11 +507,7 @@ class ModGitManager:
                     repo_dir, ["symbolic-ref", "HEAD", f"refs/heads/{MAIN_BRANCH}"]
                 )
 
-            self._run_git(repo_dir, ["config", "user.name", GIT_USER_NAME])
-            self._run_git(repo_dir, ["config", "user.email", GIT_USER_EMAIL])
-            self._run_git(repo_dir, ["config", "core.autocrlf", "false"])
-            self._run_git(repo_dir, ["config", "core.compression", "0"])
-            self._run_git(repo_dir, ["config", "gc.auto", "0"])
+            self._write_local_git_config(repo_dir)
 
             (repo_dir / ".gitignore").write_text(DEFAULT_GITIGNORE, encoding="utf-8")
             (repo_dir / ".gitattributes").write_text(DEFAULT_GITATTRIBUTES, encoding="utf-8")
@@ -397,6 +534,34 @@ class ModGitManager:
         status = self.get_status(mod_id)
         status.upstream_changed = upstream_was_updated
         return repo_dir, status, upstream_was_updated
+
+    def _write_local_git_config(self, repo_dir: Path) -> None:
+        """
+        Write per-repo Git config directly to `.git/config`, avoiding 5 sequential
+        `git config` subprocess spawns per repository.
+        """
+        cfg_path = repo_dir / ".git" / "config"
+        if not cfg_path.is_file():
+            self._run_git(repo_dir, ["config", "user.name", GIT_USER_NAME])
+            self._run_git(repo_dir, ["config", "user.email", GIT_USER_EMAIL])
+            self._run_git(repo_dir, ["config", "core.autocrlf", "false"])
+            self._run_git(repo_dir, ["config", "core.compression", "0"])
+            self._run_git(repo_dir, ["config", "gc.auto", "0"])
+            return
+
+        existing = cfg_path.read_text(encoding="utf-8", errors="replace")
+        # Append deterministic overrides (Git uses last-value-wins for duplicate keys)
+        patch = (
+            "\n[core]\n"
+            "\tautocrlf = false\n"
+            "\tcompression = 0\n"
+            "[gc]\n"
+            "\tauto = 0\n"
+            "[user]\n"
+            f"\tname = {GIT_USER_NAME}\n"
+            f"\temail = {GIT_USER_EMAIL}\n"
+        )
+        cfg_path.write_text(existing.rstrip() + "\n" + patch, encoding="utf-8")
 
     def _read_upstream_hashes_from_branch(self, repo_dir: Path) -> Dict[str, str]:
         res = self._run_git(

@@ -1265,6 +1265,162 @@ def test_skip_deploy_for_no_db_changes_and_toggle(tmp_path: Path) -> None:
     assert stale_pack.is_file()
 
 
+def test_fast_git_status_matches_subprocess_git(tmp_path: Path) -> None:
+    """Pure-Python `.git` status reader must match subprocess `git` across all lifecycle states."""
+    ws_dir = tmp_path / "ws" / "900001"
+    ws_dir.mkdir(parents=True)
+    ws_pack = ws_dir / "fast_status_mod.pack"
+    ws_pack.write_bytes(build_pfh5_bytes([("script/a.lua", b"-- a", False)], timestamp=1600000000))
+
+    gm = ModGitManager(tmp_path / "vault")
+
+    # 1. Uninitialized
+    st0 = gm.get_status("900001")
+    assert st0.initialized is False
+    assert st0.total_commits == 0
+
+    # 2. Baseline (1 commit)
+    repo_dir, st1, _ = gm.ensure_baseline_or_sync_upstream("900001", ws_pack)
+    assert st1.initialized is True
+    assert st1.total_commits == 1
+    assert st1.current_commit == st1.baseline_commit
+
+    # Verify local config written directly without `git config` subprocesses
+    cfg_user = subprocess.check_output(
+        ["git", "config", "user.name"], cwd=str(repo_dir), text=True
+    ).strip()
+    cfg_comp = subprocess.check_output(
+        ["git", "config", "core.compression"], cwd=str(repo_dir), text=True
+    ).strip()
+    assert cfg_user == "TTW3 Mod Updater"
+    assert cfg_comp == "0"
+
+    # 3. Migrated (2 commits + tag)
+    normalize_pfh5_header_in_place(repo_dir / "fast_status_mod.pack", timestamp=1700000000)
+    st2, tag, committed = gm.commit_migrated_mod("900001")
+    assert committed is True
+    fast2 = gm._get_status_fast(repo_dir, "900001")
+    assert fast2 is not None
+    assert fast2.current_commit == st2.current_commit
+    assert fast2.total_commits == 2
+    assert fast2.baseline_commit == st1.current_commit
+    assert fast2.latest_tag == tag
+    assert fast2.current_branch == "main"
+
+    # 4. Detached HEAD after rollback
+    st_rb, _ = gm.rollback_mod("900001", "baseline")
+    fast_rb = gm._get_status_fast(repo_dir, "900001")
+    assert fast_rb is not None
+    assert fast_rb.current_commit == st1.current_commit
+    assert fast_rb.current_branch == "HEAD"
+    assert fast_rb.total_commits == 2
+    assert st_rb.current_commit == st1.current_commit
+
+
+def test_schema_pickle_cache_and_invalidation(tmp_path: Path) -> None:
+    """`RonSchemaDatabase.from_ron_file` writes `.cache.pkl` and invalidates when source changes."""
+    from core.schema_migrator import clear_schema_caches
+
+    clear_schema_caches()
+    ron_v1 = """
+(
+    version: 1,
+    definitions: {
+        "cache_test_tables": [
+            (
+                version: 0,
+                fields: [
+                    (name: "key", field_type: StringU8, is_key: true, ca_order: 0),
+                ],
+            ),
+        ],
+    },
+)
+"""
+    schema_p = tmp_path / "schema_wh3.ron"
+    schema_p.write_text(ron_v1, encoding="utf-8")
+
+    db1 = RonSchemaDatabase.from_ron_file(schema_p, use_cache=True)
+    cache_p = RonSchemaDatabase.cache_path_for(schema_p)
+    assert cache_p.is_file()
+    assert db1.has_table("cache_test_tables")
+
+    # Warm disk load (after clearing in-memory cache)
+    clear_schema_caches()
+    db2 = RonSchemaDatabase.from_ron_file(schema_p, use_cache=True)
+    assert db2.has_table("cache_test_tables")
+    assert db2.get_latest("cache_test_tables").version == 0
+
+    # Mutate file content & size -> cache must invalidate cleanly
+    ron_v2 = ron_v1.replace("version: 0,", "version: 1,") + "\n// updated schema\n"
+    schema_p.write_text(ron_v2, encoding="utf-8")
+    clear_schema_caches()
+    db3 = RonSchemaDatabase.from_ron_file(schema_p, use_cache=True)
+    assert db3.get_latest("cache_test_tables").version == 1
+
+
+def test_needs_db_migration_precheck_skips_unchanged_vault_rebuild(tmp_path: Path) -> None:
+    """When `skip_unchanged_deploy=True`, Category A mods must skip creating a Git vault."""
+    ws_dir = tmp_path / "ws"
+    mod_a = ws_dir / "700001"
+    mod_a.mkdir(parents=True)
+    (mod_a / "pure_lua.pack").write_bytes(
+        build_pfh5_bytes([("script/hello.lua", b"-- hi", False)])
+    )
+
+    vault_dir = tmp_path / "vault"
+    game_data = tmp_path / "game" / "data"
+    game_data.mkdir(parents=True)
+
+    orch = BatchUpdateOrchestrator(
+        workshop_dir=ws_dir,
+        game_data_dir=game_data,
+        vault_dir=vault_dir,
+        report_dir=tmp_path / "reports",
+    )
+    records, _, _ = orch.run_batch_update(skip_unchanged_deploy=True)
+    assert len(records) == 1
+    assert records[0].migration_status == MigrationStatus.NO_DB_CHANGES
+    assert records[0].engine_used == "precheck-unchanged"
+    assert not (vault_dir / "700001" / ".git").exists()
+
+
+def test_parallel_batch_update_matches_sequential(tmp_path: Path) -> None:
+    """Parallel `run_batch_update(max_workers=4)` yields identical deterministic records."""
+    ws_dir = tmp_path / "ws"
+    for mid in ("1001", "1002", "1003", "1004"):
+        d = ws_dir / mid
+        d.mkdir(parents=True)
+        (d / f"mod_{mid}.pack").write_bytes(
+            build_pfh5_bytes([(f"script/m_{mid}.lua", b"-- test", False)])
+        )
+
+    orch_seq = BatchUpdateOrchestrator(
+        workshop_dir=ws_dir,
+        game_data_dir=tmp_path / "data_seq",
+        vault_dir=tmp_path / "vault_seq",
+        report_dir=tmp_path / "rep_seq",
+    )
+    recs_seq, _, _ = orch_seq.run_batch_update(
+        skip_unchanged_deploy=False, max_workers=1
+    )
+
+    orch_par = BatchUpdateOrchestrator(
+        workshop_dir=ws_dir,
+        game_data_dir=tmp_path / "data_par",
+        vault_dir=tmp_path / "vault_par",
+        report_dir=tmp_path / "rep_par",
+    )
+    recs_par, _, _ = orch_par.run_batch_update(
+        skip_unchanged_deploy=False, max_workers=4
+    )
+
+    assert [(r.workshop_mod_id, r.pack_filename, r.migration_status, r.git_total_commits) for r in recs_seq] == [
+        (r.workshop_mod_id, r.pack_filename, r.migration_status, r.git_total_commits) for r in recs_par
+    ]
+
+
+
 
 
 

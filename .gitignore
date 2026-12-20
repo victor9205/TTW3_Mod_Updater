@@ -19,6 +19,8 @@ desktop.ini
 mod_git_vault/
 updated_packs/
 schemas/*.ron
+schemas/*.cache.pkl
+*.cache.pkl
 *.pack
 *.log
 migration_report.json
