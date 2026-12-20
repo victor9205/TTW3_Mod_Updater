@@ -82,6 +82,7 @@ FILTER_MODES: List[str] = [
     "Category B (DB Tables)",
     "Category A (Assets/Lua)",
     "Updated",
+    "No DB Changes",
     "Manual Review",
     "Errors / Category C",
 ]
@@ -128,6 +129,8 @@ def filter_mod_rows(
         if filter_mode == "Category A (Assets/Lua)" and pack.category != ModCategory.CATEGORY_A:
             continue
         if filter_mode == "Updated" and status_val != MigrationStatus.UPDATED.value:
+            continue
+        if filter_mode == "No DB Changes" and status_val != MigrationStatus.NO_DB_CHANGES.value:
             continue
         if filter_mode == "Manual Review" and status_val != MigrationStatus.MANUAL_REVIEW.value:
             continue
